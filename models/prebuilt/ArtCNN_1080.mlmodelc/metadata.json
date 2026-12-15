@@ -1,0 +1,71 @@
+[
+  {
+    "metadataOutputVersion" : "3.0",
+    "shortDescription" : "ArtCNN 2x 1920x1080 FP16",
+    "outputSchema" : [
+      {
+        "height" : "2160",
+        "colorspace" : "Grayscale16Half",
+        "isOptional" : "0",
+        "width" : "3840",
+        "isColor" : "0",
+        "formattedType" : "Image (Grayscale16Half 3840 × 2160)",
+        "hasSizeFlexibility" : "0",
+        "type" : "Image",
+        "shortDescription" : "",
+        "name" : "upscaled"
+      }
+    ],
+    "storagePrecision" : "Float16",
+    "modelParameters" : [
+
+    ],
+    "author" : "Joao Chrisostomo, Kacper Michajłow",
+    "specificationVersion" : 9,
+    "license" : "MIT License\n\nCopyright (c) 2024 Joao Chrisostomo, Kacper Michajłow\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and\/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n",
+    "mlProgramOperationTypeHistogram" : {
+      "Ios18.clip" : 1,
+      "Ios18.relu" : 4,
+      "Ios18.add" : 1,
+      "Ios18.conv" : 7,
+      "PixelShuffle" : 1
+    },
+    "computePrecision" : "Mixed (Float16, Int32)",
+    "stateSchema" : [
+
+    ],
+    "isUpdatable" : "0",
+    "availability" : {
+      "macOS" : "15.0",
+      "tvOS" : "18.0",
+      "visionOS" : "2.0",
+      "watchOS" : "11.0",
+      "iOS" : "18.0",
+      "macCatalyst" : "18.0"
+    },
+    "modelType" : {
+      "name" : "MLModelType_mlProgram"
+    },
+    "inputSchema" : [
+      {
+        "height" : "1080",
+        "colorspace" : "Grayscale16Half",
+        "isOptional" : "0",
+        "width" : "1920",
+        "isColor" : "0",
+        "formattedType" : "Image (Grayscale16Half 1920 × 1080)",
+        "hasSizeFlexibility" : "0",
+        "type" : "Image",
+        "shortDescription" : "",
+        "name" : "luma"
+      }
+    ],
+    "userDefinedMetadata" : {
+      "com.github.apple.coremltools.version" : "9.0",
+      "com.github.apple.coremltools.source" : "milinternal",
+      "com.github.apple.coremltools.conversion_date" : "2026-12-13"
+    },
+    "generatedClassName" : "ArtCNN_1080",
+    "method" : "predict"
+  }
+]

@@ -1,0 +1,8 @@
+.DS_Store
+._*
+*.mlpackage/
+*.log
+/tools/apple-gpu-wattmeter/sample
+/tools/anime-motion-scanner/survey
+__pycache__/
+.venv/

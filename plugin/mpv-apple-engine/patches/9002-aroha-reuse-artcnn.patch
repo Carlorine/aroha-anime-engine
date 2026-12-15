@@ -1,0 +1,1026 @@
+diff --git a/player/command.c b/player/command.c
+index 3344e51442c75961e13ec4ada77bacf1fa19562d..b002954d253e5024e9ae8593178e913fe78ee05f 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -3045,6 +3045,15 @@ static int mp_property_perf_info(void *ctx, struct m_property *p, int action,
+     return M_PROPERTY_NOT_IMPLEMENTED;
+ }
+ 
++static int mp_property_aroha_sr(void *ctx, struct m_property *p, int action, void *arg)
++{
++    MPContext *mpctx = ctx;
++    const char *backend = "base";
++    if (action == M_PROPERTY_GET && mpctx->video_out)
++        vo_control(mpctx->video_out, VOCTRL_GET_AROHA_SR, &backend);
++    return m_property_strdup_ro(action, arg, backend);
++}
++
+ static int mp_property_vo(void *ctx, struct m_property *p, int action, void *arg)
+ {
+     MPContext *mpctx = ctx;
+@@ -4505,6 +4514,7 @@ static const struct m_property mp_properties_base[] = {
+     {"vo-passes", mp_property_vo_passes},
+     {"perf-info", mp_property_perf_info},
+     {"current-vo", mp_property_vo},
++    {"aroha-sr", mp_property_aroha_sr},
+     {"current-gpu-context", mp_property_gpu_context},
+     {"container-fps", mp_property_fps},
+     {"estimated-vf-fps", mp_property_vf_fps},
+diff --git a/video/out/aroha_neural.h b/video/out/aroha_neural.h
+new file mode 100644
+index 0000000..162ce7d
+--- /dev/null
++++ b/video/out/aroha_neural.h
+@@ -0,0 +1,438 @@
++// Included by avf_shaders.m (manual reference counting). One serialized
++// renderer owns the model and all reusable storage in a context.
++#pragma once
++#import <CoreML/CoreML.h>
++#import <CoreVideo/CoreVideo.h>
++#include <stdbool.h>
++#include <stdlib.h>
++
++struct aroha_neural;
++static CVPixelBufferRef aroha_neural_render(struct aroha_neural *, CVPixelBufferRef, bool, int);
++static void aroha_neural_destroy(struct aroha_neural *);
++
++#if defined(__arm64__) && TARGET_OS_OSX
++#include <arm_neon.h>
++#include <dispatch/dispatch.h>
++
++struct aroha_neural {
++    int style, w, h;
++    MLModel *model;
++    MLDictionaryFeatureProvider *provider;
++    MLMultiArray *rgb;
++    CVPixelBufferRef luma;
++    CVPixelBufferPoolRef pool;
++    OSType format;
++};
++
++static void aroha_neural_destroy(struct aroha_neural *ctx)
++{
++    if (!ctx) return;
++    [ctx->provider release];
++    [ctx->model release];
++    [ctx->rgb release];
++    if (ctx->luma) CVPixelBufferRelease(ctx->luma);
++    if (ctx->pool) CVPixelBufferPoolRelease(ctx->pool);
++    free(ctx);
++}
++
++API_AVAILABLE(macos(14.0))
++static struct aroha_neural *an_create(int style, int width, int height)
++{
++    if ((style != 1 && style != 2) ||
++        !((width == 1920 && height == 1080) || (width == 1280 && height == 720)))
++        return NULL;
++    struct aroha_neural *ctx = calloc(1, sizeof(*ctx));
++    if (!ctx) return NULL;
++    ctx->style = style;
++    ctx->w = width;
++    ctx->h = height;
++    @autoreleasepool {
++        @try {
++            NSString *name = [NSString stringWithFormat:@"%@_%d", style == 1 ? @"M5" : @"ArtCNN", height];
++            NSURL *url = [[NSBundle mainBundle] URLForResource:name withExtension:@"mlmodelc"
++                                                  subdirectory:@"Neural"];
++            bool available = false;
++            for (id device in MLModel.availableComputeDevices)
++                available |= [device isKindOfClass:MLNeuralEngineComputeDevice.class];
++            if (url && available) {
++                MLModelConfiguration *config = [[[MLModelConfiguration alloc] init] autorelease];
++                config.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
++                ctx->model = [[MLModel modelWithContentsOfURL:url configuration:config error:NULL] retain];
++            }
++            MLFeatureValue *input = nil;
++            if (ctx->model && style == 1) {
++                ctx->rgb = [[MLMultiArray alloc] initWithShape:@[@1, @3, @(height), @(width)]
++                                                      dataType:MLMultiArrayDataTypeFloat16 error:NULL];
++                if (ctx->rgb) input = [MLFeatureValue featureValueWithMultiArray:ctx->rgb];
++            } else if (ctx->model) {
++                NSDictionary *attrs = @{(id)kCVPixelBufferIOSurfacePropertiesKey: @{},
++                                        (id)kCVPixelBufferMetalCompatibilityKey: @YES};
++                if (CVPixelBufferCreate(NULL, width, height, kCVPixelFormatType_OneComponent16Half,
++                                        (CFDictionaryRef)attrs, &ctx->luma) == kCVReturnSuccess)
++                    input = [MLFeatureValue featureValueWithPixelBuffer:ctx->luma];
++            }
++            NSString *key = style == 1 ? @"rgb" : @"luma";
++            if (input && [ctx->model.modelDescription.inputDescriptionsByName[key] isAllowedValue:input])
++                ctx->provider = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{key:input} error:NULL];
++            if (ctx->provider) return ctx;
++        } @catch (NSException *exception) {
++            // Incompatible or damaged model: the caller retains the GLSL path.
++        }
++    }
++    aroha_neural_destroy(ctx);
++    return NULL;
++}
++
++static struct aroha_neural *aroha_neural_create(int style, int width, int height)
++{
++    if (@available(macOS 14, *)) return an_create(style, width, height);
++    return NULL;
++}
++
++static CVPixelBufferRef an_alloc(struct aroha_neural *ctx, OSType format)
++{
++    if (!ctx->pool || ctx->format != format) {
++        NSDictionary *spec = @{(id)kCVPixelBufferIOSurfacePropertiesKey: @{},
++            (id)kCVPixelBufferMetalCompatibilityKey: @YES,
++            (id)kCVPixelBufferPixelFormatTypeKey: @(format),
++            (id)kCVPixelBufferWidthKey: @(2 * ctx->w), (id)kCVPixelBufferHeightKey: @(2 * ctx->h)};
++        CVPixelBufferPoolRef pool = NULL;
++        if (CVPixelBufferPoolCreate(NULL, NULL, (CFDictionaryRef)spec, &pool)) return NULL;
++        if (ctx->pool) CVPixelBufferPoolRelease(ctx->pool);
++        ctx->pool = pool;
++        ctx->format = format;
++    }
++    CVPixelBufferRef out = NULL;
++    if (CVPixelBufferPoolCreatePixelBuffer(NULL, ctx->pool, &out)) return NULL;
++    return out;
++}
++
++struct an_color {
++    bool ten, left, top;
++    float max_value, black, mid, yrange, crange, kr, kb;
++};
++
++static inline uint16x8_t an_load(const uint8_t *p, int x, bool ten)
++{
++    return ten ? vshrq_n_u16(vld1q_u16((const uint16_t *)p + x), 6)
++               : vmovl_u8(vld1_u8(p + x));
++}
++
++static inline void an_store(uint8_t *p, int x, bool ten, uint16x8_t value)
++{
++    if (ten) vst1q_u16((uint16_t *)p + x, vshlq_n_u16(value, 6));
++    else vst1_u8(p + x, vqmovn_u16(value));
++}
++
++static inline float32x4_t an_float(uint16x4_t x)
++{
++    return vcvtq_f32_u32(vmovl_u16(x));
++}
++
++static inline float32x4_t an_clip(float32x4_t x)
++{
++    return vminq_f32(vmaxq_f32(x, vdupq_n_f32(0)), vdupq_n_f32(1));
++}
++
++// Vertical bilinear weights sum to four. Keep this precision through the
++// horizontal stage, then round once when packing the ArtCNN UV plane.
++static inline uint16x8_t an_vertical(const uint8_t *base, size_t pitch, int h,
++                                    int x, int y, struct an_color c)
++{
++    int row = y / 2;
++    int other = row + (y & 1 ? 1 : -1);
++    if (other < 0 || other >= h / 2) other = row;
++    uint16x8_t a = an_load(base + pitch * row, x, c.ten);
++    uint16x8_t b = an_load(base + pitch * other, x, c.ten);
++    if (c.top) return vshlq_n_u16(vaddq_u16(a, (y & 1) ? b : a), 1);
++    return vmlaq_n_u16(b, a, 3);
++}
++
++static inline uint16x8x2_t an_chroma(const uint8_t *base, size_t pitch, int w, int h,
++                                     int x, int y, struct an_color c)
++{
++    uint16x8_t a = an_vertical(base, pitch, h, x, y, c);
++    uint32x4_t pairs = vreinterpretq_u32_u16(a);
++    uint16x8_t l = x ? an_vertical(base, pitch, h, x - 2, y, c)
++                     : vreinterpretq_u16_u32(vextq_u32(vdupq_laneq_u32(pairs, 0), pairs, 3));
++    uint16x8_t r = x+8 < w ? an_vertical(base, pitch, h, x + 2, y, c)
++                           : vreinterpretq_u16_u32(vextq_u32(pairs, vdupq_laneq_u32(pairs, 3), 1));
++    l = c.left ? vshlq_n_u16(a, 2) : vmlaq_n_u16(l, a, 3);
++    r = c.left ? vshlq_n_u16(vaddq_u16(a, r), 1) : vmlaq_n_u16(r, a, 3);
++    uint32x4x2_t lr = vzipq_u32(vreinterpretq_u32_u16(l), vreinterpretq_u32_u16(r));
++    return (uint16x8x2_t){{vreinterpretq_u16_u32(lr.val[0]), vreinterpretq_u16_u32(lr.val[1])}};
++}
++
++struct an_tensor { size_t plane, row, step; };
++
++API_AVAILABLE(macos(14.0))
++static bool an_layout(MLMultiArray *array, NSArray<NSNumber *> *strides, NSInteger bytes,
++                      int w, int h, struct an_tensor *layout)
++{
++    if (array.dataType != MLMultiArrayDataTypeFloat16 || strides.count != 4 ||
++        ![array.shape isEqualToArray:@[@1, @3, @(h), @(w)]] || bytes <= 0)
++        return false;
++    size_t p = strides[1].unsignedLongLongValue, r = strides[2].unsignedLongLongValue;
++    size_t x = strides[3].unsignedLongLongValue;
++    if (!p || !r || !x || p > UINT32_MAX || r > UINT32_MAX || x > UINT32_MAX ||
++        (2*p + (h-1)*r + (w-1)*x + 1) > (size_t)bytes / sizeof(float16_t))
++        return false;
++    *layout = (struct an_tensor){p,r,x};
++    return true;
++}
++
++static inline void an_write(float16_t *p, size_t step, float32x4_t rgb)
++{
++    float16x4_t v = vcvt_f16_f32(an_clip(rgb));
++    if (step == 1) vst1_f16(p, v);
++    else for (int i = 0; i < 4; i++) p[i*step] = v[i];
++}
++
++static inline float32x4_t an_read(const float16_t *p, size_t step)
++{
++    float16x4_t v = step == 1 ? vld1_f16(p) : (float16x4_t){p[0],p[step],p[2*step],p[3*step]};
++    return an_clip(vcvt_f32_f16(v));
++}
++
++static inline void an_decode(uint16x4_t y, uint16x4_t cb, uint16x4_t cr,
++                             float16_t *dst, struct an_tensor t, struct an_color c)
++{
++    float32x4_t l = (an_float(y) - c.black) * (1.f / c.yrange);
++    float32x4_t u = (an_float(cb) - 16*c.mid) * (1.f / (16*c.crange));
++    float32x4_t v = (an_float(cr) - 16*c.mid) * (1.f / (16*c.crange));
++    float32x4_t rd = v * (2.f - 2*c.kr), bd = u * (2.f - 2*c.kb);
++    an_write(dst, t.step, l + rd);
++    an_write(dst + t.plane, t.step, l - (rd*c.kr + bd*c.kb) * (1.f / (1-c.kr-c.kb)));
++    an_write(dst + 2*t.plane, t.step, l + bd);
++}
++
++// Work on disjoint bands, not one dispatch per line. Both input and output
++// buffers remain locked until all synchronous blocks have returned.
++static void an_rows(int h, void (^work)(int start, int end))
++{
++    dispatch_apply((h+31)/32, DISPATCH_APPLY_AUTO, ^(size_t band) {
++        int first = (int)band * 32;
++        work(first, MIN(first+32, h));
++    });
++}
++
++static void an_prepare(CVPixelBufferRef src, float16_t *data, struct an_tensor t, struct an_color c)
++{
++    int w = (int)CVPixelBufferGetWidth(src), h = (int)CVPixelBufferGetHeight(src);
++    const uint8_t *y0 = CVPixelBufferGetBaseAddressOfPlane(src,0);
++    const uint8_t *uv = CVPixelBufferGetBaseAddressOfPlane(src,1);
++    size_t sy = CVPixelBufferGetBytesPerRowOfPlane(src,0);
++    size_t sc = CVPixelBufferGetBytesPerRowOfPlane(src,1);
++    an_rows(h, ^(int start, int end) {
++        for (int y = start; y < end; y++) {
++            float16_t *d = data + y*t.row;
++            for (int x = 0; x < w; x += 8) {
++                uint16x8_t l = an_load(y0 + y*sy, x, c.ten);
++                if (!t.plane) {
++                    // ArtCNN's LUMA hook sees encoded samples, not expanded RGB.
++                    float16x4_t lo = vcvt_f16_f32(an_float(vget_low_u16(l)) * (1.f/c.max_value));
++                    float16x4_t hi = vcvt_f16_f32(an_float(vget_high_u16(l)) * (1.f/c.max_value));
++                    vst1q_f16(d+x, vcombine_f16(lo,hi));
++                    continue;
++                }
++                uint16x8x2_t lr = an_chroma(uv, sc, w, h, x, y, c);
++                uint16x8x2_t p = vuzpq_u16(lr.val[0],lr.val[1]);
++                an_decode(vget_low_u16(l),vget_low_u16(p.val[0]),vget_low_u16(p.val[1]),d+x*t.step,t,c);
++                an_decode(vget_high_u16(l),vget_high_u16(p.val[0]),vget_high_u16(p.val[1]),d+(x+4)*t.step,t,c);
++            }
++        }
++    });
++}
++
++static inline uint16x4_t an_quant(float32x4_t x, float max_value)
++{
++    return vqmovn_u32(vcvtnq_u32_f32(vminq_f32(x, vdupq_n_f32(max_value))));
++}
++
++static inline uint16x4_t an_encode(const float16_t *p, struct an_tensor t, struct an_color c,
++                                  float32x4_t *du, float32x4_t *dv)
++{
++    float32x4_t r = an_read(p,t.step), g = an_read(p+t.plane,t.step);
++    float32x4_t b = an_read(p+2*t.plane,t.step);
++    float32x4_t l = g + (r-g)*c.kr + (b-g)*c.kb;
++    *du = (b-l)*(c.crange/(2-2*c.kb));
++    *dv = (r-l)*(c.crange/(2-2*c.kr));
++    return an_quant(l*c.yrange + c.black,c.max_value);
++}
++
++// 4:2:0: centered samples average pairs. Horizontally co-sited samples
++// use the previous odd, current even and next odd in a 1:2:1 filter.
++static inline float32x4_t an_reduce(float32x4_t a, float32x4_t b, bool left, float *last)
++{
++    if (!left) return vpaddq_f32(a,b)*0.5f;
++    float32x4_t even = vuzp1q_f32(a,b), odd = vuzp2q_f32(a,b);
++    float32x4_t prev = vextq_f32(vdupq_n_f32(*last), odd, 3);
++    *last = odd[3];
++    return even*0.5f + (odd+prev)*0.25f;
++}
++
++static void an_pack_rgb(const float16_t *src, struct an_tensor t, CVPixelBufferRef dst,
++                        struct an_color c)
++{
++    int w = (int)CVPixelBufferGetWidth(dst), h = (int)CVPixelBufferGetHeight(dst);
++    uint8_t *y0 = CVPixelBufferGetBaseAddressOfPlane(dst,0);
++    uint8_t *uv = CVPixelBufferGetBaseAddressOfPlane(dst,1);
++    size_t sy = CVPixelBufferGetBytesPerRowOfPlane(dst,0);
++    size_t sc = CVPixelBufferGetBytesPerRowOfPlane(dst,1);
++    an_rows(h, ^(int start, int end) {
++        for (int y = start; y < end; y += 2) {
++            float prev_u = 0, prev_v = 0;
++            for (int x = 0; x < w; x += 8) {
++                float32x4_t u[4], v[4];
++                for (int j = 0; j < 2; j++) {
++                    const float16_t *p = src + (y+j)*t.row + x*t.step;
++                    uint16x4_t l = an_encode(p,t,c,&u[2*j],&v[2*j]);
++                    uint16x4_t r = an_encode(p+4*t.step,t,c,&u[2*j+1],&v[2*j+1]);
++                    an_store(y0 + (y+j)*sy, x, c.ten, vcombine_u16(l,r));
++                }
++                if (!c.top) {
++                    for (int j = 0; j < 2; j++) {
++                        u[j] = (u[j]+u[j+2])*0.5f;
++                        v[j] = (v[j]+v[j+2])*0.5f;
++                    }
++                }
++                if (!x) { prev_u = u[0][0]; prev_v = v[0][0]; }
++                float32x4_t cb = an_reduce(u[0],u[1],c.left,&prev_u) + c.mid;
++                float32x4_t cr = an_reduce(v[0],v[1],c.left,&prev_v) + c.mid;
++                uint16x4x2_t pair = vzip_u16(an_quant(cb,c.max_value), an_quant(cr,c.max_value));
++                an_store(uv + (y/2)*sc, x, c.ten, vcombine_u16(pair.val[0],pair.val[1]));
++            }
++        }
++    });
++}
++
++static void an_pack_luma(CVPixelBufferRef src, CVPixelBufferRef luma, CVPixelBufferRef dst,
++                         struct an_color c)
++{
++    int w = (int)CVPixelBufferGetWidth(src), h = (int)CVPixelBufferGetHeight(src);
++    const uint8_t *in = CVPixelBufferGetBaseAddress(luma);
++    const uint8_t *uv = CVPixelBufferGetBaseAddressOfPlane(src,1);
++    uint8_t *dy = CVPixelBufferGetBaseAddressOfPlane(dst,0);
++    uint8_t *dc = CVPixelBufferGetBaseAddressOfPlane(dst,1);
++    size_t pitch = CVPixelBufferGetBytesPerRow(luma);
++    size_t sc = CVPixelBufferGetBytesPerRowOfPlane(src,1);
++    size_t sy = CVPixelBufferGetBytesPerRowOfPlane(dst,0);
++    size_t sd = CVPixelBufferGetBytesPerRowOfPlane(dst,1);
++    an_rows(h, ^(int start, int end) {
++        for (int y = start; y < end; y++) {
++            for (int j = 2*y; j < 2*y+2; j++) {
++                const float16_t *line = (const float16_t *)(in + j*pitch);
++                for (int x = 0; x < 2*w; x += 8) {
++                    float32x4_t a = an_clip(vcvt_f32_f16(vld1_f16(line+x)));
++                    float32x4_t b = an_clip(vcvt_f32_f16(vld1_f16(line+x+4)));
++                    an_store(dy + j*sy, x, c.ten,
++                        vcombine_u16(an_quant(a*c.max_value,c.max_value), an_quant(b*c.max_value,c.max_value)));
++                }
++            }
++            for (int x = 0; x < w; x += 8) {
++                uint16x8x2_t lr = an_chroma(uv,sc,w,h,x,y,c);
++                an_store(dc + y*sd, 2*x, c.ten, vrshrq_n_u16(lr.val[0],4));
++                an_store(dc + y*sd, 2*x+8, c.ten, vrshrq_n_u16(lr.val[1],4));
++            }
++        }
++    });
++}
++
++API_AVAILABLE(macos(14.0))
++static bool an_infer(struct aroha_neural *ctx, CVPixelBufferRef src, CVPixelBufferRef dst, struct an_color c)
++{
++    __block bool input_ok = false;
++    if (ctx->rgb) {
++        [ctx->rgb getMutableBytesWithHandler:^(void *bytes, NSInteger size, NSArray<NSNumber *> *strides) {
++            struct an_tensor t;
++            if (bytes && an_layout(ctx->rgb,strides,size,ctx->w,ctx->h,&t)) {
++                an_prepare(src,bytes,t,c);
++                input_ok = true;
++            }
++        }];
++    } else {
++        if (CVPixelBufferLockBaseAddress(ctx->luma,0)) return false;
++        float16_t *data = CVPixelBufferGetBaseAddress(ctx->luma);
++        if (data) {
++            struct an_tensor t = {0, CVPixelBufferGetBytesPerRow(ctx->luma)/2, 1};
++            an_prepare(src,data,t,c);
++            input_ok = true;
++        }
++        CVPixelBufferUnlockBaseAddress(ctx->luma,0);
++    }
++    if (!input_ok) return false;
++    id<MLFeatureProvider> result = [ctx->model predictionFromFeatures:ctx->provider error:NULL];
++    MLFeatureValue *value = [result featureValueForName:@"upscaled"];
++    if (ctx->rgb) {
++        if (value.type != MLFeatureTypeMultiArray) return false;
++        MLMultiArray *rgb = value.multiArrayValue;
++        __block bool packed = false;
++        [rgb getBytesWithHandler:^(const void *bytes, NSInteger size) {
++            struct an_tensor t;
++            if (bytes && an_layout(rgb,rgb.strides,size,2*ctx->w,2*ctx->h,&t)) {
++                an_pack_rgb(bytes,t,dst,c);
++                packed = true;
++            }
++        }];
++        return packed;
++    }
++    if (value.type != MLFeatureTypeImage) return false;
++    CVPixelBufferRef y = value.imageBufferValue;
++    if (!y || CVPixelBufferGetPixelFormatType(y) != kCVPixelFormatType_OneComponent16Half ||
++        CVPixelBufferGetWidth(y) != 2*ctx->w || CVPixelBufferGetHeight(y) != 2*ctx->h ||
++        CVPixelBufferLockBaseAddress(y,kCVPixelBufferLock_ReadOnly)) return false;
++    bool ok = CVPixelBufferGetBaseAddress(y) != NULL;
++    if (ok) an_pack_luma(src,y,dst,c);
++    CVPixelBufferUnlockBaseAddress(y,kCVPixelBufferLock_ReadOnly);
++    return ok;
++}
++
++static CVPixelBufferRef aroha_neural_render(struct aroha_neural *ctx, CVPixelBufferRef src,
++                                             bool bt601, int chroma)
++{
++    if (!ctx || !src || CVPixelBufferGetWidth(src) != ctx->w || CVPixelBufferGetHeight(src) != ctx->h ||
++        CVPixelBufferGetPlaneCount(src) != 2 || CVPixelBufferGetWidthOfPlane(src,1) != ctx->w/2 ||
++        CVPixelBufferGetHeightOfPlane(src,1) != ctx->h/2) return NULL;
++    OSType format = CVPixelBufferGetPixelFormatType(src);
++    bool ten = format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
++               format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
++    bool full = format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
++                format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
++    if (!ten && !full && format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) return NULL;
++    float max_value = ten ? 1023 : 255, unit = ten ? 4 : 1;
++    struct an_color c = {
++        .ten=ten, .left=chroma==1 || chroma==3, .top=chroma==3,
++        .max_value=max_value, .black=full ? 0 : 16*unit, .mid=128*unit,
++        .yrange=full ? max_value : 219*unit, .crange=full ? max_value : 224*unit,
++        .kr=bt601 ? 0.299f : 0.2126f, .kb=bt601 ? 0.114f : 0.0722f,
++    };
++    @autoreleasepool {
++        CVPixelBufferRef out = NULL;
++        bool input_locked = false, output_locked = false, ok = false;
++        @try {
++            out = an_alloc(ctx,format);
++            input_locked = out && CVPixelBufferLockBaseAddress(src,kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess;
++            output_locked = input_locked && CVPixelBufferLockBaseAddress(out,0) == kCVReturnSuccess;
++            if (output_locked && CVPixelBufferGetBaseAddressOfPlane(src,0) &&
++                CVPixelBufferGetBaseAddressOfPlane(src,1) && CVPixelBufferGetBaseAddressOfPlane(out,0) &&
++                CVPixelBufferGetBaseAddressOfPlane(out,1)) {
++                if (@available(macOS 14, *)) ok = an_infer(ctx,src,out,c);
++            }
++        } @catch (NSException *exception) {
++            ok = false;
++        }
++        if (output_locked) CVPixelBufferUnlockBaseAddress(out,0);
++        if (input_locked) CVPixelBufferUnlockBaseAddress(src,kCVPixelBufferLock_ReadOnly);
++        if (!ok) {
++            if (out) CVPixelBufferRelease(out);
++            return NULL;
++        }
++        return out;
++    }
++}
++
++#else
++static CVPixelBufferRef aroha_neural_render(struct aroha_neural *ctx, CVPixelBufferRef src, bool bt601,
++                                             int chroma) { return NULL; }
++static void aroha_neural_destroy(struct aroha_neural *ctx) {}
++#endif
+diff --git a/video/out/aroha_sr.h b/video/out/aroha_sr.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5173ada1a9ae72c91f942a4fabfa3555bb0c2dbb
+--- /dev/null
++++ b/video/out/aroha_sr.h
+@@ -0,0 +1,125 @@
++#pragma once
++#include "aroha_neural.h"
++#include <dispatch/dispatch.h>
++
++// Each worker owns its model and scratch buffers. Never capture the VO or
++// mp_image in asynchronous work: a seek/uninit can outlive the caller.
++struct aroha_worker {
++    dispatch_queue_t queue;
++    dispatch_group_t job;
++    struct aroha_neural *model;
++    CVPixelBufferRef result;
++    bool disabled;
++    bool late;
++    int timeouts;
++    int64_t deadline;
++};
++
++struct aroha_sr {
++    int width, height;
++    struct aroha_worker *slot[2];
++};
++
++static void aroha_sr_close(struct aroha_sr *sr)
++{
++    for (int i = 0; i < 2; i++) {
++        struct aroha_worker *w = sr->slot[i];
++        if (!w) continue;
++        dispatch_queue_t queue = w->queue;
++        dispatch_async(queue, ^{
++            @autoreleasepool {
++                if (w->result) CVPixelBufferRelease(w->result);
++                aroha_neural_destroy(w->model);
++                dispatch_release(w->job);
++                free(w);
++            }
++        });
++        dispatch_release(queue);
++    }
++    *sr = (struct aroha_sr){0};
++}
++
++static void aroha_sr_open(struct aroha_sr *sr, int style, int width, int height,
++                          CVPixelBufferRef src, bool bt601, int chroma)
++{
++    if (sr->width == width && sr->height == height) return;
++    aroha_sr_close(sr);
++    sr->width = width;
++    sr->height = height;
++#if defined(__arm64__) && TARGET_OS_OSX
++    for (int i = 0; i < 2; i++) {
++        int id_style = i ? 3 - style : style;
++        struct aroha_worker *w = calloc(1, sizeof(*w));
++        if (!w) continue;
++        w->queue = dispatch_queue_create("win.aroha.sr",
++            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
++                                                   QOS_CLASS_USER_INTERACTIVE, 0));
++        w->job = dispatch_group_create();
++        w->deadline = mp_time_ns() + MP_TIME_S_TO_NS(5);
++        sr->slot[id_style-1] = w;
++        // Prepare both styles once. This avoids starting the alternate model
++        // during a manual recipe change. No warm-up buffer is ever presented.
++        CVPixelBufferRetain(src);
++        dispatch_group_async(w->job, w->queue, ^{
++            @autoreleasepool {
++                w->model = aroha_neural_create(id_style, width, height);
++                if (w->model) {
++                    CVPixelBufferRef test = aroha_neural_render(w->model, src, bt601, chroma);
++                    if (test) CVPixelBufferRelease(test);
++                    else {
++                        aroha_neural_destroy(w->model);
++                        w->model = NULL;
++                    }
++                }
++                CVPixelBufferRelease(src);
++            }
++        });
++    }
++#endif
++}
++
++static struct aroha_worker *aroha_sr_ready(struct aroha_sr *sr, int style, bool *pending)
++{
++    struct aroha_worker *w = sr->slot[style-1];
++    if (!w || w->disabled) return NULL;
++    if (dispatch_group_wait(w->job, DISPATCH_TIME_NOW)) {
++        *pending = mp_time_ns() < w->deadline;
++        if (!*pending) w->disabled = true;
++        return NULL;
++    }
++    if (w->late) {
++        // Only the VO consumes results. A late frame has already been
++        // presented as an original, and can never be used for a later PTS.
++        w->late = false;
++        if (!w->result) {
++            w->disabled = true;
++            return NULL;
++        }
++        CVPixelBufferRelease(w->result);
++        w->result = NULL;
++    }
++    return w->model ? w : NULL;
++}
++
++static CVPixelBufferRef aroha_sr_predict(struct aroha_worker *w, CVPixelBufferRef src,
++                                        bool bt601, int chroma)
++{
++    CVPixelBufferRetain(src);
++    dispatch_group_async(w->job, w->queue, ^{
++        w->result = aroha_neural_render(w->model, src, bt601, chroma);
++        CVPixelBufferRelease(src);
++    });
++    // An expired job drains on its own queue. Don't enqueue subsequent frames
++    // behind it or ever consume a late result from a different timestamp.
++    if (dispatch_group_wait(w->job, dispatch_time(DISPATCH_TIME_NOW, 60*NSEC_PER_MSEC))) {
++        w->late = true;
++        w->deadline = mp_time_ns() + MP_TIME_S_TO_NS(0.5);
++        w->disabled = ++w->timeouts >= 3;
++        return NULL;
++    }
++    w->timeouts = 0;
++    CVPixelBufferRef result = w->result;
++    w->result = NULL;
++    if (!result) w->disabled = true;
++    return result;
++}
+diff --git a/video/out/avf_shaders.h b/video/out/avf_shaders.h
+index 374e537964409c1f1c4a7143a2dd4ce9aaec4ea0..03e840d27c39c20f6accf6c889a48f25fd1c52b0 100644
+--- a/video/out/avf_shaders.h
++++ b/video/out/avf_shaders.h
+@@ -59,6 +59,8 @@ void avf_shaders_destroy(struct avf_shaders **s);
+ // Loads --glsl-shaders with --glsl-shader-opts applied, replacing the hooks
+ // loaded before. Returns how many shaders loaded.
+ int avf_shaders_load(struct avf_shaders *s, const struct gl_video_opts *opts);
++bool avf_shaders_reusable(struct avf_shaders *s);
++int avf_shaders_neural_style(const struct gl_video_opts *opts);
+ 
+ // Frees the renderer, its intermediate textures and the output buffers. The
+ // device and the shader cache stay for the next render.
+diff --git a/video/out/avf_shaders.m b/video/out/avf_shaders.m
+index a738e00d6fee68f5e3a9dbf7d3f173ddafe9cc47..89753338ef4f905f5814bc9830acbd0f29daeb1d 100644
+--- a/video/out/avf_shaders.m
++++ b/video/out/avf_shaders.m
+@@ -107,6 +107,7 @@ struct avf_shaders {
+ 
+     const struct pl_hook **hooks;
+     int num_hooks;
++    bool reusable;
+     pl_renderer rr;
+ 
+     CVPixelBufferPoolRef pool;
+@@ -275,6 +276,52 @@ done:
+ 
+ // --- hooks
+ 
++// Only trust resources shipped in this app, never a user file with a
++// matching basename. Check the bytes parsed by libplacebo, once per load.
++static bool bundled_static_shader(const char *fname, bstr shader)
++{
++    @autoreleasepool {
++        NSString *resources = NSBundle.mainBundle.resourcePath.stringByResolvingSymlinksInPath;
++        NSString *root = [resources stringByAppendingPathComponent:@"shaders"];
++        NSString *file = [NSString stringWithUTF8String:fname].stringByResolvingSymlinksInPath;
++        if (!root || ![file hasPrefix:[root stringByAppendingString:@"/"]] ||
++            ![file.pathExtension isEqualToString:@"glsl"])
++            return false;
++
++        // Reject per-dispatch inputs, writable resources and token pasting.
++        // COMPUTE writing the current pass's out_image is frame-local.
++        NSString *code = [[[NSString alloc] initWithBytes:shader.start
++            length:shader.len encoding:NSUTF8StringEncoding] autorelease];
++        NSString *state = @"(?i)\\b(frame|random|rand|time|pts|seed|clock|atomic\\w*)\\b"
++                          @"|//!\\s*(PARAM|BUFFER|STORAGE)\\b|##|\\\\[\\r\\n]";
++        return code && [code rangeOfString:state options:NSRegularExpressionSearch].location == NSNotFound;
++    }
++}
++
++bool avf_shaders_reusable(struct avf_shaders *s)
++{
++    return s->reusable && s->num_hooks > 0 && !pl_gpu_is_failed(s->gpu);
++}
++
++// Recognize only the two unmodified recipes in the application bundle.
++// Never spin up Vulkan or compile hooks just to choose a Core ML backend.
++int avf_shaders_neural_style(const struct gl_video_opts *opts)
++{
++    @autoreleasepool {
++        char **paths = opts->user_shaders;
++        if ((opts->user_shader_opts && opts->user_shader_opts[0]) ||
++            !paths || !paths[0] || (paths[1] && paths[2])) return 0;
++        NSString *root = [NSBundle.mainBundle.resourcePath.stringByResolvingSymlinksInPath
++                          stringByAppendingPathComponent:@"shaders"];
++        NSString *a = [NSString stringWithUTF8String:paths[0]].stringByResolvingSymlinksInPath;
++        if (!paths[1])
++            return [a isEqualToString:[root stringByAppendingPathComponent:@"artcnn/ArtCNN_C4F16.glsl"]] ? 2 : 0;
++        NSString *b = [NSString stringWithUTF8String:paths[1]].stringByResolvingSymlinksInPath;
++        return [a isEqualToString:[root stringByAppendingPathComponent:@"anime4k/Anime4K_Restore_CNN_M.glsl"]] &&
++               [b isEqualToString:[root stringByAppendingPathComponent:@"anime4k/Anime4K_Upscale_CNN_x2_M.glsl"]] ? 1 : 0;
++    }
++}
++
+ static const struct pl_hook *load_hook(struct avf_shaders *s, const char *path)
+ {
+     if (!path || !path[0])
+@@ -286,6 +333,8 @@ static const struct pl_hook *load_hook(struct avf_shaders *s, const char *path)
+     const struct pl_hook *hook = NULL;
+     if (shader.len)
+         hook = pl_mpv_user_shader_parse(s->gpu, (const char *)shader.start, shader.len);
++    s->reusable = s->reusable && hook && !hook->num_parameters &&
++                  bundled_static_shader(fname, shader);
+     talloc_free(tmp);
+     return hook;
+ }
+@@ -417,10 +466,12 @@ static void free_hooks(struct avf_shaders *s)
+ int avf_shaders_load(struct avf_shaders *s, const struct gl_video_opts *opts)
+ {
+     free_hooks(s);
++    s->reusable = !opts->user_shader_opts || !opts->user_shader_opts[0];
+     for (int i = 0; opts->user_shaders && opts->user_shaders[i]; i++) {
+         const char *path = opts->user_shaders[i];
+         const struct pl_hook *hook = load_hook(s, path);
+         if (!hook) {
++            s->reusable = false;
+             MP_ERR(s, "Cannot load shader %s\n", path);
+             continue;
+         }
+@@ -870,6 +921,16 @@ void avf_shaders_destroy(struct avf_shaders **sp)
+ 
+ #else // HAVE_VULKAN && HAVE_MOLTENVK
+ 
++int avf_shaders_neural_style(const struct gl_video_opts *opts)
++{
++    return 0;
++}
++
++bool avf_shaders_reusable(struct avf_shaders *s)
++{
++    return false;
++}
++
+ struct avf_shaders *avf_shaders_create(struct mp_log *log,
+                                        struct mpv_global *global,
+                                        const struct gl_video_opts *opts)
+diff --git a/video/out/vo.h b/video/out/vo.h
+index 18a3b0c667987c6213f9b2f88eba2451899190a9..06bac2802aba7b2f893e648688163a00ea6f6bb0 100644
+--- a/video/out/vo.h
++++ b/video/out/vo.h
+@@ -102,6 +102,7 @@ enum mp_voctrl {
+     // char *** (NULL terminated array compatible with CONF_TYPE_STRING_LIST)
+     // names for displays the window is on
+     VOCTRL_GET_DISPLAY_NAMES,
++    VOCTRL_GET_AROHA_SR, // const char **, static storage
+ 
+     // Retrieve window contents. (Normal screenshots use vo_get_current_frame().)
+     // Deprecated for VOCTRL_SCREENSHOT with corresponding flags.
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+index 5bcad60..212ef67 100644
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -42,6 +42,7 @@
+ #include "sub/osd.h"
+ 
+ #import <CoreMedia/CoreMedia.h>
++#import <IOSurface/IOSurfaceRef.h>
+ #import <AVFoundation/AVFoundation.h>
+ #import <CoreGraphics/CoreGraphics.h>
+ #import <CoreImage/CoreImage.h>
+@@ -592,6 +593,8 @@ static double avf_servo_rate(int64_t error_ns, double nominal_rate,
+ }
+ // --- end avf sync servo core ---
+ 
++#include "aroha_sr.h"
++
+ struct priv {
+     struct mp_hwdec_ctx hwctx;
+     struct m_config_cache *opts_cache;
+@@ -858,6 +861,16 @@ struct priv {
+     // shader cache.
+     struct m_config_cache *gl_opts_cache;
+     struct avf_shaders *shaders;
++    struct mp_image *reuse_source;
++    CVPixelBufferRef reuse_result;
++    uint32_t reuse_seed;
++    struct avf_shaders_target reuse_target;
++    double reuse_pts;
++    struct aroha_sr sr;
++    const char *sr_backend;
++    int reuse_style;
++    int sr_recipe;
++    bool recipe_known;
+     bool shaders_dirty;      // --glsl-shaders or --glsl-shader-opts changed
+     bool shaders_loaded;     // the stage has at least one hook
+     bool shaders_failed;     // no stage until the options change
+@@ -2002,7 +2015,8 @@ static void update_shader_options(struct vo *vo)
+ 
+     p->shaders_dirty = true;
+     p->shaders_failed = false;
+-    if (p->shaders_loaded || shaders_configured(p))
++    p->recipe_known = false;
++    if (p->sr_recipe || p->shaders_loaded || shaders_configured(p))
+         vo->want_redraw = true;
+ }
+ 
+@@ -5305,10 +5319,19 @@ static int preinit(struct vo *vo)
+ // Apple ships, and a larger layer gets the picture scaled up by the layer.
+ #define AVF_SHADER_MAX_DIM 8192
+ 
+-// Log, once per change, why frames go without the user shaders.
++static void clear_shaded_frame(struct priv *p)
++{
++    mp_image_unrefp(&p->reuse_source);
++    if (p->reuse_result)
++        CVPixelBufferRelease(p->reuse_result);
++    p->reuse_result = NULL;
++}
++
+ static void skip_user_shaders(struct vo *vo, const char *why)
+ {
+     struct priv *p = vo->priv;
++    p->sr_backend = "base";
++    clear_shaded_frame(p);
+ 
+     if (!p->shaders_skip || strcmp(p->shaders_skip, why) != 0)
+         MP_INFO(vo, "User shaders not applied: %s\n", why);
+@@ -5342,6 +5365,27 @@ static const char *user_shaders_skip_reason(struct vo *vo, mp_image_t *mpi,
+     return NULL;
+ }
+ 
++static bool ensure_glsl(struct vo *vo, const struct gl_video_opts *opts)
++{
++    struct priv *p = vo->priv;
++    if (!p->shaders) {
++        p->shaders = avf_shaders_create(vo->log, vo->global, opts);
++        if (!p->shaders) {
++            p->shaders_failed = true;
++            skip_user_shaders(vo, "the GPU stage failed");
++            return false;
++        }
++        p->shaders_dirty = true;
++    }
++    if (p->shaders_dirty) {
++        p->shaders_dirty = false;
++        p->shaders_loaded = avf_shaders_load(p->shaders, opts) > 0;
++    }
++    if (!p->shaders_loaded)
++        skip_user_shaders(vo, "no shader could be loaded");
++    return p->shaders_loaded;
++}
++
+ // --glsl-shaders: the frame rendered through the shaders at the size it is
+ // shown at (avf_shaders.h), or NULL to present the frame itself.
+ static CVPixelBufferRef render_user_shaders(struct vo *vo, mp_image_t *mpi,
+@@ -5352,6 +5396,10 @@ static CVPixelBufferRef render_user_shaders(struct vo *vo, mp_image_t *mpi,
+     const struct gl_video_opts *opts = p->gl_opts_cache->opts;
+ 
+     if (!shaders_configured(p)) {
++        p->sr_backend = "base";
++        p->sr_recipe = 0;
++        p->recipe_known = false;
++        clear_shaded_frame(p);
+         if (p->shaders_loaded) {
+             avf_shaders_load(p->shaders, opts);
+             avf_shaders_release_frames(p->shaders);
+@@ -5370,22 +5418,10 @@ static CVPixelBufferRef render_user_shaders(struct vo *vo, mp_image_t *mpi,
+         return NULL;
+     }
+ 
+-    if (!p->shaders) {
+-        p->shaders = avf_shaders_create(vo->log, vo->global, opts);
+-        if (!p->shaders) {
+-            p->shaders_failed = true;
+-            skip_user_shaders(vo, "the GPU stage failed");
+-            return NULL;
+-        }
+-        p->shaders_dirty = true;
+-    }
+-    if (p->shaders_dirty) {
+-        p->shaders_dirty = false;
+-        p->shaders_loaded = avf_shaders_load(p->shaders, opts) > 0;
+-    }
+-    if (!p->shaders_loaded) {
+-        skip_user_shaders(vo, "no shader could be loaded");
+-        return NULL;
++    if (!p->recipe_known) {
++        clear_shaded_frame(p);
++        p->sr_recipe = avf_shaders_neural_style(opts);
++        p->recipe_known = true;
+     }
+ 
+     if (!p->shader_layer_valid) {
+@@ -5407,8 +5443,90 @@ static CVPixelBufferRef render_user_shaders(struct vo *vo, mp_image_t *mpi,
+         return NULL;
+     }
+ 
++    // Reuse only consecutive views of one retained decoder image. New video
++    // sample timing and subtitle presentation still run for every grid slot.
++    OSType format = CVPixelBufferGetPixelFormatType(pixbuf);
++    IOSurfaceRef surface = CVPixelBufferGetIOSurface(pixbuf);
++    bool nv12 = format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
++                format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
++    bool p010 = format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
++                format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
++    bool standard_sdr = mpi->params.color.transfer == PL_COLOR_TRC_BT_1886 &&
++        (mpi->params.color.primaries == PL_COLOR_PRIM_BT_709 ||
++         mpi->params.color.primaries == PL_COLOR_PRIM_BT_601_525 ||
++         mpi->params.color.primaries == PL_COLOR_PRIM_BT_601_625) &&
++        (mpi->params.repr.sys == PL_COLOR_SYSTEM_BT_709 ||
++         mpi->params.repr.sys == PL_COLOR_SYSTEM_BT_601);
++    bool eligible = surface && mpi->imgfmt == IMGFMT_VIDEOTOOLBOX &&
++        (nv12 || (p010 && standard_sdr)) && !mpi->dovi && !mpi->params.repr.dovi &&
++        mpi->params.repr.sys != PL_COLOR_SYSTEM_DOLBYVISION &&
++        !pl_color_transfer_is_hdr(mpi->params.color.transfer) &&
++        mpi->pts != MP_NOPTS_VALUE && isfinite(mpi->pts);
++    int style = p->sr_recipe;
++    const int w = mpi->params.w, h = mpi->params.h;
++    // The 1080p RGB model takes ~27 ms per miss. At 48/60 fps keep the
++    // same sharp recipe on the GPU. The luma model and 720p fit on ANE.
++    bool prefer_gpu = style == 1 && h == 1080 && mpi->nominal_fps > 31.0;
++    bool can_use = style && !prefer_gpu && eligible && standard_sdr &&
++        ((w == 1920 && h == 1080) || (w == 1280 && h == 720)) &&
++        CVPixelBufferGetWidth(pixbuf) == w && CVPixelBufferGetHeight(pixbuf) == h &&
++        mpi->params.p_w == mpi->params.p_h && !mpi->params.rotate &&
++        target.x0 == 0 && target.y0 == 0 && target.x1 == w && target.y1 == h;
++    bool bt601 = mpi->params.repr.sys == PL_COLOR_SYSTEM_BT_601;
++    int chroma = mpi->params.chroma_location == PL_CHROMA_LEFT ? 1 :
++                 mpi->params.chroma_location == PL_CHROMA_CENTER ? 2 :
++                 mpi->params.chroma_location == PL_CHROMA_TOP_LEFT ? 3 : 0;
++    struct aroha_worker *worker = NULL;
++    if (can_use) {
++        bool pending = false;
++        aroha_sr_open(&p->sr, style, w, h, pixbuf, bt601, chroma);
++        worker = aroha_sr_ready(&p->sr, style, &pending);
++        if (pending) {
++            clear_shaded_frame(p);
++            p->sr_backend = "pending";
++            return NULL; // AVFoundation presents this original, with its own PTS.
++        }
++    }
++    if (!worker) {
++        if (!ensure_glsl(vo, opts)) return NULL;
++        eligible = eligible && avf_shaders_reusable(p->shaders);
++    }
++    struct avf_shaders_target gl_target = target;
++    if (worker) {
++        target.w = w * 2;
++        target.h = h * 2;
++    }
++    p->sr_backend = worker ? (style == 1 ? "ane-m5" : "ane-artcnn") : "glsl";
++    uint32_t seed = eligible ? IOSurfaceGetSeed(surface) : 0;
++    struct avf_shaders_target old = p->reuse_target;
++    bool hit = eligible && p->reuse_source && p->reuse_result && p->reuse_seed == seed &&
++        p->reuse_style == (worker ? style : 0) &&
++        mpi->pts > p->reuse_pts && mpi->pts - p->reuse_pts < 0.1 &&
++        p->reuse_source->planes[3] == (uint8_t *)pixbuf &&
++        mp_image_params_equal(&p->reuse_source->params, &mpi->params) &&
++        old.w == target.w && old.h == target.h && old.x0 == target.x0 &&
++        old.y0 == target.y0 && old.x1 == target.x1 && old.y1 == target.y1;
++    if (hit) {
++        p->reuse_pts = mpi->pts;
++        return CVPixelBufferRetain(p->reuse_result);
++    }
++    clear_shaded_frame(p);
+     CVPixelBufferRef out = NULL;
+-    switch (avf_shaders_render(p->shaders, mpi, pixbuf, &target, &out)) {
++    if (worker) {
++        out = aroha_sr_predict(worker, pixbuf, bt601, chroma);
++        if (!out) {
++            if (worker->late && !worker->disabled) {
++                p->sr_backend = "pending";
++                return NULL;
++            }
++            worker = NULL;
++            target = gl_target;
++            if (!ensure_glsl(vo, opts)) return NULL;
++            eligible = eligible && avf_shaders_reusable(p->shaders);
++            p->sr_backend = "glsl";
++        }
++    }
++    if (!out) switch (avf_shaders_render(p->shaders, mpi, pixbuf, &target, &out)) {
+     case AVF_SHADERS_OK:
+         break;
+     case AVF_SHADERS_ERROR:
+@@ -5459,6 +5577,16 @@ static CVPixelBufferRef render_user_shaders(struct vo *vo, mp_image_t *mpi,
+     p->shaders_in_h = in_h;
+     p->shaders_out_w = target.w;
+     p->shaders_out_h = target.h;
++    if (eligible && seed == IOSurfaceGetSeed(surface)) {
++        p->reuse_source = mp_image_new_ref(mpi);
++        if (p->reuse_source) {
++            p->reuse_result = CVPixelBufferRetain(out);
++            p->reuse_style = worker ? style : 0;
++            p->reuse_target = target;
++            p->reuse_seed = seed;
++            p->reuse_pts = mpi->pts;
++        }
++    }
+     return out;
+ }
+ 
+@@ -5942,6 +6070,11 @@ static void clear_subtitle_state(struct vo *vo)
+ 
+ static int reconfig(struct vo *vo, struct mp_image_params *params)
+ {
++    struct priv *sr_priv = vo->priv;
++    if (sr_priv->sr.width != params->w || sr_priv->sr.height != params->h)
++        aroha_sr_close(&sr_priv->sr);
++    sr_priv->sr_backend = "base";
++    clear_shaded_frame(vo->priv);
+     MP_VERBOSE(vo, "reconfig: %dx%d\n", params->w, params->h);
+ 
+     // Clear subtitles when video configuration changes
+@@ -5958,6 +6091,8 @@ static int reconfig(struct vo *vo, struct mp_image_params *params)
+ static void uninit(struct vo *vo)
+ {
+     struct priv *p = vo->priv;
++    aroha_sr_close(&p->sr);
++    clear_shaded_frame(p);
+ 
+     drop_pending_osd(p);
+     if (p->osd_pending_timer) {
+@@ -6112,7 +6247,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
+         if (atomic_exchange(&p->shader_layer_stale, false)) {
+             p->shader_layer_valid = false;
+             // Re-render a paused frame at the new size.
+-            if (p->shaders_loaded)
++            if (p->shaders_loaded || p->sr_recipe)
+                 vo->want_redraw = true;
+         }
+         update_avfoundation_options(vo);
+@@ -6126,14 +6261,18 @@ static int control(struct vo *vo, uint32_t request, void *data)
+         sync_osd_layer_frame(vo);
+         // --keepaspect decides the user shaders' output; re-render a paused
+         // frame with the new one.
+-        if (p->shaders_loaded)
++        if (p->shaders_loaded || p->sr_recipe)
+             vo->want_redraw = true;
+         return VO_TRUE;
+     case VOCTRL_SET_PANSCAN:
+         clear_subtitle_cache(p);
+         sync_osd_layer_frame(vo);
+         return VO_TRUE;
++    case VOCTRL_GET_AROHA_SR:
++        *(const char **)data = p->sr_backend ? p->sr_backend : "base";
++        return VO_TRUE;
+     case VOCTRL_RESET:
++        clear_shaded_frame(p);
+         // Fired by vo_seek_reset() on every seek (and on stop/track change).
+         // Flush queued-but-undisplayed samples without removing the on-screen
+         // frame: removing it blanks the layer to black until the first
