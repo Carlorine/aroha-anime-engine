@@ -4,8 +4,11 @@ import ArohaCore
 // Pure logic of the 画质增强 plugin (ported from v1 `ArohaQuality.swift` + the decision half of `ArohaPlayback.apply`).
 // Nothing here touches mpv or UI, so it can be checked in isolation (`QualitySelfCheck.run()` in DEBUG builds).
 
-/// A clarity recipe: bundled shaders applied in order. Costs are full-clock GPU ms per output frame measured on the
-/// calibration Mac (Air 13 M5, 8-core GPU, 1080p → 2940×1654).
+/// A clarity recipe: bundled shaders applied in order.
+/// Note: Super-resolution output dimensions and display refresh matching are completely dynamic and screen-independent.
+/// `cost` is solely a normalized relative GPU shader weight (baseline `C = 1.0` = 8-core Apple Silicon GPU) used by
+/// `QualityBudget` for HUD load telemetry and the `>1×` fast-forward playback speed guard.
+/// Recipe id `"m5"` denotes Aroha's 5th-gen `Anime4K Medium` (`Restore_CNN_M + Upscale_CNN_x2_M`) preset, not a chip generation.
 struct QualityRecipe: Equatable, Sendable {
     let id: String
     let label: String

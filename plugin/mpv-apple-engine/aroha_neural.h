@@ -1,21 +1,34 @@
-// Included by avf_shaders.m (manual reference counting). One serialized
-// renderer owns the model and all reusable storage in a context.
+// Included by avf_shaders.m or standalone Apple Silicon (macOS / iOS / tvOS)
+// video players. Manual reference counting (-fno-objc-arc compatible).
+// One serialized renderer owns the model and all reusable storage in a context.
 #pragma once
+#include <TargetConditionals.h>
 #import <CoreML/CoreML.h>
 #import <CoreVideo/CoreVideo.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdlib.h>
+#include <time.h>
+
+#if defined(__arm64__) && (TARGET_OS_OSX || TARGET_OS_IOS || TARGET_OS_TV)
+#define AROHA_NEURAL_APPLE 1
+#else
+#define AROHA_NEURAL_APPLE 0
+#endif
 
 struct aroha_neural;
-static CVPixelBufferRef aroha_neural_render(struct aroha_neural *, CVPixelBufferRef, bool, int);
-static void aroha_neural_destroy(struct aroha_neural *);
+static inline CVPixelBufferRef aroha_neural_render(struct aroha_neural *, CVPixelBufferRef, bool, int);
+static inline bool aroha_neural_fits_fps(const struct aroha_neural *, double, bool);
+static inline void aroha_neural_destroy(struct aroha_neural *);
 
-#if defined(__arm64__) && TARGET_OS_OSX
+#if AROHA_NEURAL_APPLE
 #include <arm_neon.h>
 #include <dispatch/dispatch.h>
 
 struct aroha_neural {
     int style, w, h;
+    double warm_ms, ema_ms;
+    uint32_t samples;
     MLModel *model;
     MLDictionaryFeatureProvider *provider;
     MLMultiArray *rgb;
@@ -24,7 +37,7 @@ struct aroha_neural {
     OSType format;
 };
 
-static void aroha_neural_destroy(struct aroha_neural *ctx)
+static inline void aroha_neural_destroy(struct aroha_neural *ctx)
 {
     if (!ctx) return;
     [ctx->provider release];
@@ -35,11 +48,27 @@ static void aroha_neural_destroy(struct aroha_neural *ctx)
     free(ctx);
 }
 
-API_AVAILABLE(macos(14.0))
+static NSURL *an_find_model_url(NSString *family, int width, int height)
+{
+    NSBundle *bundle = [NSBundle mainBundle];
+    NSMutableArray<NSString *> *names = [NSMutableArray arrayWithObject:
+        [NSString stringWithFormat:@"%@_%dx%d", family, width, height]];
+    if ((int64_t)width * 9 == (int64_t)height * 16)
+        [names addObject:[NSString stringWithFormat:@"%@_%d", family, height]];
+    for (NSString *name in names) {
+        NSURL *nested = [bundle URLForResource:name withExtension:@"mlmodelc" subdirectory:@"Neural"];
+        if (nested) return nested;
+        NSURL *flat = [bundle URLForResource:name withExtension:@"mlmodelc"];
+        if (flat) return flat;
+    }
+    return nil;
+}
+
+API_AVAILABLE(macos(14.0), ios(17.0), tvos(17.0))
 static struct aroha_neural *an_create(int style, int width, int height)
 {
-    if ((style != 1 && style != 2) ||
-        !((width == 1920 && height == 1080) || (width == 1280 && height == 720)))
+    // NEON packing processes 8 horizontal pixels and 2 vertical 4:2:0 rows per step.
+    if ((style != 1 && style != 2) || width < 64 || height < 64 || (width & 7) || (height & 1))
         return NULL;
     struct aroha_neural *ctx = calloc(1, sizeof(*ctx));
     if (!ctx) return NULL;
@@ -48,9 +77,8 @@ static struct aroha_neural *an_create(int style, int width, int height)
     ctx->h = height;
     @autoreleasepool {
         @try {
-            NSString *name = [NSString stringWithFormat:@"%@_%d", style == 1 ? @"M5" : @"ArtCNN", height];
-            NSURL *url = [[NSBundle mainBundle] URLForResource:name withExtension:@"mlmodelc"
-                                                  subdirectory:@"Neural"];
+            NSString *family = style == 1 ? @"M5" : @"ArtCNN";
+            NSURL *url = an_find_model_url(family, width, height);
             bool available = false;
             for (id device in MLModel.availableComputeDevices)
                 available |= [device isKindOfClass:MLNeuralEngineComputeDevice.class];
@@ -76,17 +104,29 @@ static struct aroha_neural *an_create(int style, int width, int height)
                 ctx->provider = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{key:input} error:NULL];
             if (ctx->provider) return ctx;
         } @catch (NSException *exception) {
-            // Incompatible or damaged model: the caller retains the GLSL path.
+            // Incompatible or missing model: the caller retains the GPU shader path.
         }
     }
     aroha_neural_destroy(ctx);
     return NULL;
 }
 
-static struct aroha_neural *aroha_neural_create(int style, int width, int height)
+static inline struct aroha_neural *aroha_neural_create(int style, int width, int height)
 {
-    if (@available(macOS 14, *)) return an_create(style, width, height);
+    if (@available(macOS 14.0, iOS 17.0, tvOS 17.0, *)) return an_create(style, width, height);
     return NULL;
+}
+
+static inline bool aroha_neural_fits_fps(const struct aroha_neural *ctx, double nominal_fps, bool currently_active)
+{
+    if (!ctx) return false;
+    if (nominal_fps <= 1.0) return true;
+    double cost_ms = ctx->ema_ms > 0.0 ? ctx->ema_ms : ctx->warm_ms;
+    if (cost_ms <= 0.0)
+        return !(ctx->style == 1 && (int64_t)ctx->w * ctx->h >= 1920 * 1080 && nominal_fps > 31.0);
+    double budget_ms = 1000.0 / nominal_fps;
+    // Hysteresis prevents back-and-forth toggling when a device sits near the frame budget.
+    return cost_ms <= budget_ms * (currently_active ? 0.93 : 0.85);
 }
 
 static CVPixelBufferRef an_alloc(struct aroha_neural *ctx, OSType format)
@@ -165,7 +205,7 @@ static inline uint16x8x2_t an_chroma(const uint8_t *base, size_t pitch, int w, i
 
 struct an_tensor { size_t plane, row, step; };
 
-API_AVAILABLE(macos(14.0))
+API_AVAILABLE(macos(14.0), ios(17.0), tvos(17.0))
 static bool an_layout(MLMultiArray *array, NSArray<NSNumber *> *strides, NSInteger bytes,
                       int w, int h, struct an_tensor *layout)
 {
@@ -338,7 +378,7 @@ static void an_pack_luma(CVPixelBufferRef src, CVPixelBufferRef luma, CVPixelBuf
     });
 }
 
-API_AVAILABLE(macos(14.0))
+API_AVAILABLE(macos(14.0), ios(17.0), tvos(17.0))
 static bool an_infer(struct aroha_neural *ctx, CVPixelBufferRef src, CVPixelBufferRef dst, struct an_color c)
 {
     __block bool input_ok = false;
@@ -379,7 +419,7 @@ static bool an_infer(struct aroha_neural *ctx, CVPixelBufferRef src, CVPixelBuff
     if (value.type != MLFeatureTypeImage) return false;
     CVPixelBufferRef y = value.imageBufferValue;
     if (!y || CVPixelBufferGetPixelFormatType(y) != kCVPixelFormatType_OneComponent16Half ||
-        CVPixelBufferGetWidth(y) != 2*ctx->w || CVPixelBufferGetHeight(y) != 2*ctx->h ||
+        CVPixelBufferGetWidth(y) != (size_t)(2*ctx->w) || CVPixelBufferGetHeight(y) != (size_t)(2*ctx->h) ||
         CVPixelBufferLockBaseAddress(y,kCVPixelBufferLock_ReadOnly)) return false;
     bool ok = CVPixelBufferGetBaseAddress(y) != NULL;
     if (ok) an_pack_luma(src,y,dst,c);
@@ -387,12 +427,12 @@ static bool an_infer(struct aroha_neural *ctx, CVPixelBufferRef src, CVPixelBuff
     return ok;
 }
 
-static CVPixelBufferRef aroha_neural_render(struct aroha_neural *ctx, CVPixelBufferRef src,
-                                             bool bt601, int chroma)
+static inline CVPixelBufferRef aroha_neural_render(struct aroha_neural *ctx, CVPixelBufferRef src,
+                                                   bool bt601, int chroma)
 {
-    if (!ctx || !src || CVPixelBufferGetWidth(src) != ctx->w || CVPixelBufferGetHeight(src) != ctx->h ||
-        CVPixelBufferGetPlaneCount(src) != 2 || CVPixelBufferGetWidthOfPlane(src,1) != ctx->w/2 ||
-        CVPixelBufferGetHeightOfPlane(src,1) != ctx->h/2) return NULL;
+    if (!ctx || !src || CVPixelBufferGetWidth(src) != (size_t)ctx->w || CVPixelBufferGetHeight(src) != (size_t)ctx->h ||
+        CVPixelBufferGetPlaneCount(src) != 2 || CVPixelBufferGetWidthOfPlane(src,1) != (size_t)(ctx->w/2) ||
+        CVPixelBufferGetHeightOfPlane(src,1) != (size_t)(ctx->h/2)) return NULL;
     OSType format = CVPixelBufferGetPixelFormatType(src);
     bool ten = format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
                format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
@@ -409,6 +449,7 @@ static CVPixelBufferRef aroha_neural_render(struct aroha_neural *ctx, CVPixelBuf
     @autoreleasepool {
         CVPixelBufferRef out = NULL;
         bool input_locked = false, output_locked = false, ok = false;
+        uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         @try {
             out = an_alloc(ctx,format);
             input_locked = out && CVPixelBufferLockBaseAddress(src,kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess;
@@ -416,7 +457,7 @@ static CVPixelBufferRef aroha_neural_render(struct aroha_neural *ctx, CVPixelBuf
             if (output_locked && CVPixelBufferGetBaseAddressOfPlane(src,0) &&
                 CVPixelBufferGetBaseAddressOfPlane(src,1) && CVPixelBufferGetBaseAddressOfPlane(out,0) &&
                 CVPixelBufferGetBaseAddressOfPlane(out,1)) {
-                if (@available(macOS 14, *)) ok = an_infer(ctx,src,out,c);
+                if (@available(macOS 14.0, iOS 17.0, tvOS 17.0, *)) ok = an_infer(ctx,src,out,c);
             }
         } @catch (NSException *exception) {
             ok = false;
@@ -427,12 +468,24 @@ static CVPixelBufferRef aroha_neural_render(struct aroha_neural *ctx, CVPixelBuf
             if (out) CVPixelBufferRelease(out);
             return NULL;
         }
+        double elapsed_ms = (double)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) * 1e-6;
+        // Sample 0 includes one-time ANE execution plan warm-up; sample 1+ reflects steady-state device speed.
+        if (ctx->samples == 1) {
+            ctx->warm_ms = elapsed_ms;
+            ctx->ema_ms = elapsed_ms;
+        } else if (ctx->samples > 1) {
+            ctx->ema_ms = ctx->ema_ms * 0.85 + elapsed_ms * 0.15;
+        }
+        ctx->samples++;
         return out;
     }
 }
 
 #else
-static CVPixelBufferRef aroha_neural_render(struct aroha_neural *ctx, CVPixelBufferRef src, bool bt601,
-                                             int chroma) { return NULL; }
-static void aroha_neural_destroy(struct aroha_neural *ctx) {}
+static inline struct aroha_neural *aroha_neural_create(int style, int width, int height) { (void)style; (void)width; (void)height; return NULL; }
+static inline CVPixelBufferRef aroha_neural_render(struct aroha_neural *ctx, CVPixelBufferRef src, bool bt601,
+                                                   int chroma) { (void)ctx; (void)src; (void)bt601; (void)chroma; return NULL; }
+static inline bool aroha_neural_fits_fps(const struct aroha_neural *ctx, double nominal_fps,
+                                         bool currently_active) { (void)ctx; (void)nominal_fps; (void)currently_active; return false; }
+static inline void aroha_neural_destroy(struct aroha_neural *ctx) { (void)ctx; }
 #endif

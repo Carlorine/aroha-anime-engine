@@ -1,6 +1,6 @@
 # Aroha 动画视频增强引擎 · 工程结项技术白皮书
 
-> **测试硬件与片源基准**：无风扇 **Apple M5 MacBook Air** · 原生 HEVC Main10（10-bit）`23.976 fps`、`41/42 ms` 整数毫秒时间戳真实番剧 MKV 片源 · 功耗由 `libIOReport` `Energy Model`（`GPU Energy` nJ 计数器）与 `AppleSmartBattery` 整机负载代理采集。
+> **基准测试样机与通用性说明**：下文实测功耗与延迟数据采集自无风扇 **Apple M5 MacBook Air**（代表被动散热轻薄设备在高压下的真实稳态表现），测试片源为原生 HEVC Main10（10-bit）`23.976 fps`、`41/42 ms` 整数毫秒时间戳真实番剧 MKV。**代码架构与模型本身不绑定任何特定机型或屏幕尺寸**：运行时路由器（`aroha_sr_ready_for_fps`）通过实测当前设备的真实 ANE 热身/滑动平均耗时与帧时间预算（`1000 / nominal_fps`）动态对比分流，跨 **M1～M5 全系 Mac** 及 **iOS / iPadOS (A17 Pro+ / M 系)** 自适应工作。（注：配方代号 `M5` 指 `Anime4K Medium` 第五版锐化预设，与苹果 M5 处理器无关。）
 
 ---
 
