@@ -116,7 +116,7 @@ struct QualityBudget: Sendable {
     static func isLowLatency(source: QualitySource, outFps: Double?) -> Bool {
         guard let outFps, source.fps > 0, !source.hdr, !source.isAbove1080p else { return false }
         let ratio = outFps / source.fps
-        return abs(ratio - 2.0) < 0.02 || abs(ratio - 4.0) < 0.02
+        return abs(ratio - 2.0) < 0.01 || abs(ratio - 4.0) < 0.01
     }
 
     func shaderCost(_ r: QualityRecipe, _ s: QualitySource) -> Double {
@@ -155,11 +155,13 @@ struct QualityPlan: Equatable, Sendable {
     var speedBypassNote = ""
     var load = 0.0
 
-    /// v1 `ArohaPlayback.apply`, minus mpv: faithful recipe (lookup table for 自动), VideoToolbox interpolation with the
-    /// 4K/HDR, already-at-refresh and high-fps guards, and the speed guard that pauses a recipe the GPU can't sustain.
+    /// vtinterp consumes media timestamps. Convert the display budget to media fps before setting its grid.
     static func make(source: QualitySource, choices c: QualityChoices, displayFps display: Double, speed: Double,
-                     preInterpolated: Bool, budget: QualityBudget = .init()) -> QualityPlan {
+                     preInterpolated: Bool, budget: QualityBudget = .init(), limit: QualityLimit = .requested) -> QualityPlan {
         var plan = QualityPlan()
+        let rate = speed.isFinite && speed > 0 ? speed : 1
+        let capacity = display / max(1, rate)
+        let double = source.fps * 2
         if preInterpolated {
             plan.note = "离线预补帧 · 已启用"
         } else if c.compare {
@@ -168,16 +170,27 @@ struct QualityPlan: Equatable, Sendable {
             plan.note = "原帧输出"
         } else if source.isAbove1080p || source.hdr {
             plan.note = "4K / HDR 片源暂不支持实时补帧"
-        } else if source.fps * 1.05 >= display {
-            plan.note = "片源帧率已达屏幕刷新率"
+        } else if !capacity.isFinite || !source.fps.isFinite || source.fps < 1 || source.fps * 1.05 >= capacity {
+            plan.note = "当前帧率无需补帧"
+        } else if c.toDisplay && display <= 61 && double <= capacity {
+            // 24 → 60 uses the slow fractional converter on a 60 Hz Mac. Even at
+            // 1× it can miss deadlines after a seek. Prefer an exact low-latency grid.
+            plan.target = double
+            if capacity - double > 0.5 {
+                plan.speedBypassNote = String(format: "%.0f Hz 屏幕优先使用低延迟双倍补帧，保持音画同步", display)
+            }
+        } else if c.toDisplay && rate > 1.01 {
+            // Fractional FRC can accumulate substantial A/V drift on fast seeks
+            // even below the estimated GPU budget. Stay on low-latency 2× or native.
+            plan.target = double <= capacity ? double : nil
+            plan.speedBypassNote = plan.target == nil ? "当前倍速下使用原帧，恢复常速后继续跟随屏幕" : "当前倍速下使用低延迟双倍补帧"
+            if plan.target == nil { plan.note = "原帧输出" }
         } else if c.toDisplay {
-            plan.target = display
-            plan.note = String(format: "跟随屏幕 %.0f → %.0f fps", source.fps, display)
-        } else if source.fps > 31 {
-            plan.note = "高帧率片源，不再翻倍"
+            plan.target = capacity
+        } else if source.fps > 31 || double > capacity {
+            plan.note = "当前倍速下不再翻倍"
         } else {
-            plan.target = source.fps * 2
-            plan.note = String(format: "2× 流畅 %.0f → %.0f fps", source.fps, source.fps * 2)
+            plan.target = double
         }
 
         var recipe: QualityRecipe
@@ -191,22 +204,92 @@ struct QualityPlan: Equatable, Sendable {
             recipe = QualityRecipes.named(c.tier) ?? QualityRecipes.base
             plan.reason = "手动"
         }
-        // Above 1× the shaders render speed × fps frames a second. A recipe that can't keep up makes the picture trail
-        // the sound (frames enqueued past their display time, then dropped), worst right after a seek; pause it until
-        // the speed comes back down.
-        if speed > 1.01, !c.compare, !recipe.shaders.isEmpty {
-            let renderFps = (plan.target ?? (source.fps > 0 ? source.fps : 23.976)) * speed
-            let load = budget.shaderCost(recipe, source) * renderFps / (1000 * budget.C * budget.theta)
-            if load > 1 {
-                plan.speedBypassNote = String(format: "%g× 倍速下每秒需渲染 %.0f 帧，「%@」跟不上会导致音画不同步，已暂停清晰度增强；回到 1× 自动恢复。",
-                                              speed, renderFps, recipe.label)
-                recipe = QualityRecipes.base
+        // Estimates come from one reference laptop. Use measured pressure at normal speed.
+        // When fast-forwarding, remove extra synthesis before giving up clarity.
+        func cost(_ fps: Double?) -> Double {
+            budget.utilization(recipe, source, outFps: fps) * rate
+        }
+        if rate > 1.01, let target = plan.target, cost(target) > 1 {
+            plan.target = double < target && cost(double) <= 1 ? double : nil
+            plan.speedBypassNote = "当前倍速下已减少补帧"
+            plan.note = "当前倍速下使用原帧"
+        }
+        if rate > 1.01, !recipe.shaders.isEmpty, cost(nil) > 1 {
+            plan.speedBypassNote = "当前倍速下已暂停清晰度增强"
+            recipe = QualityRecipes.base
+        }
+        if !c.compare, limit != .requested {
+            switch limit {
+            case .requested: break
+            case .double:
+                if let target = plan.target { plan.target = min(double, target) }
+                plan.speedBypassNote = "为保持同步，暂时改为双倍补帧"
+            case .native, .plain:
+                plan.target = nil
+                if limit == .plain { recipe = QualityRecipes.base }
+                plan.speedBypassNote = limit == .plain ? "为保持同步，暂时关闭画面增强" : "为保持同步，暂时停用补帧"
+                plan.note = "原帧输出"
             }
         }
+        if let target = plan.target {
+            plan.note = String(format: "补帧目标 %.1f → %.1f fps", source.fps, target)
+        }
         plan.recipe = recipe
-        plan.shaders = c.compare ? [] : recipe.shaders + (c.filterShader.map { [$0] } ?? [])
-        plan.load = budget.utilization(recipe, source, outFps: plan.target)
+        plan.shaders = c.compare || limit == .plain ? [] : recipe.shaders + (c.filterShader.map { [$0] } ?? [])
+        plan.load = cost(plan.target)
         return plan
+    }
+}
+
+/// Temporary per-file restrictions. Never persisted as the user's choices.
+enum QualityLimit: Sendable { case requested, double, native, plain }
+
+struct QualityProtection {
+    private(set) var limit: QualityLimit = .requested
+    private var history: [QualityLimit] = []
+    private var previous: (drops: Int, late: Int)?
+    private var bad = 0
+    private var good = 0
+    private var recoveryDelay = 20
+
+    /// Discard the sample straddling a seek, pause, counter reset or graph change.
+    mutating func settle() {
+        previous = nil
+        bad = 0
+        good = 0
+    }
+
+    /// Once a second of active playback, independently of the optional HUD.
+    mutating func sample(drops: Int, late: Int, drift: Double, sourceFPS: Double,
+                         target: Double?, hasShaders: Bool) -> Bool {
+        let before = previous
+        previous = (drops, late)
+        guard let before, drops >= before.drops, late >= before.late else {
+            bad = 0
+            good = 0
+            return false
+        }
+        let dropped = drops - before.drops
+        let delayed = late - before.late
+        let overloaded = dropped >= 3 || delayed >= 4 || abs(drift) > 0.12
+        bad = overloaded ? bad + 1 : 0
+        good = dropped == 0 && delayed <= 1 && abs(drift) < 0.05 ? good + 1 : 0
+        if bad >= 2 {
+            let next: QualityLimit
+            if let target {
+                next = target > sourceFPS * 2.01 ? .double : .native
+            } else if hasShaders {
+                next = .plain
+            } else { return false }
+            guard limit != next else { return false }
+            history.append(limit)
+            limit = next
+        } else if good >= recoveryDelay, let restored = history.popLast() {
+            limit = restored
+            recoveryDelay = min(120, recoveryDelay * 2)
+        } else { return false }
+        settle()
+        return true
     }
 }
 
@@ -256,9 +339,34 @@ enum QualitySelfCheck {
         expect(QualityPlan.make(source: src(1920, 1080, fps: 60), choices: auto, displayFps: 60, speed: 1, preInterpolated: false).target == nil, "60fps on 60Hz → none")
         expect(QualityPlan.make(source: src(1920, 1080, fps: 50), choices: auto, displayFps: 120, speed: 1, preInterpolated: false).target == nil, "50fps → no doubling")
         expect(QualityPlan.make(source: src(1920, 1080), choices: auto, displayFps: 120, speed: 1, preInterpolated: true).target == nil, "pre-interpolated → none")
-        // Speed guard: 1080p m5 + 2× interp at 2× speed = 12.6 ms × 96 fps ≈ 1.47 > 1 → bypass; at 1× ≈ 0.74 → keep.
+        // Fast-forward sheds interpolation first. An already high-rate source may also need to bypass shaders.
         let fast = QualityPlan.make(source: src(1920, 1080), choices: auto, displayFps: 120, speed: 2, preInterpolated: false)
-        expect(fast.recipe?.id == "base" && fast.shaders.isEmpty && !fast.speedBypassNote.isEmpty, "2× speed pauses m5")
+        expect(fast.recipe?.id == "m5" && fast.target == nil && !fast.speedBypassNote.isEmpty, "drop interpolation before m5")
+        let high = QualityPlan.make(source: src(1920, 1080, fps: 60), choices: disp, displayFps: 60, speed: 2, preInterpolated: false)
+        expect(high.recipe?.id == "base" && high.target == nil, "120 source frames per second → bypass")
+        var light = disp; light.tier = "base"
+        expect(QualityPlan.make(source: src(1280, 720, fps: 24), choices: light, displayFps: 60, speed: 1,
+                                preInterpolated: false).target == 48, "24 fps on 60 Hz avoids high-latency FRC")
+        let capped = QualityPlan.make(source: src(1280, 720, fps: 24), choices: light, displayFps: 60, speed: 1.5, preInterpolated: false)
+        expect(capped.target == nil, "60 Hz at 1.5× avoids slow fractional conversion")
+        let fastDouble = QualityPlan.make(source: src(1280, 720, fps: 24), choices: light, displayFps: 60, speed: 1.25, preInterpolated: false)
+        expect(fastDouble.target == 48, "60 Hz at 1.25× → exact low-latency 2×")
+        let native = QualityPlan.make(source: src(1920, 1080, fps: 30), choices: disp, displayFps: 60, speed: 2, preInterpolated: false)
+        expect(native.target == nil, "30 fps at 2× already fills a 60 Hz panel")
+        let reduced = QualityPlan.make(source: src(1920, 1080, fps: 24), choices: disp, displayFps: 60, speed: 1, preInterpolated: false, limit: .double)
+        expect(reduced.target == 48, "protect 24 → 60 by using 2×")
+        var protection = QualityProtection()
+        func observe(_ drops: Int, _ drift: Double = 0, _ target: Double? = 60) -> Bool {
+            protection.sample(drops: drops, late: 0, drift: drift, sourceFPS: 24, target: target, hasShaders: true)
+        }
+        expect(!observe(0) && !observe(6), "one spike keeps the requested mode")
+        protection.settle()
+        expect(!observe(12) && !observe(16) && observe(20) && protection.limit == .double, "seek reset and two sustained drops")
+        expect(!observe(0) && !observe(0, -0.2, 48) && observe(0, -0.2, 48) && protection.limit == .native, "persistent A/V lag")
+        for _ in 0..<20 { expect(!observe(0, 0, nil), "avoid early restoration") }
+        expect(observe(0, 0, nil) && protection.limit == .double, "restore one level after 20 good samples")
+        for _ in 0..<40 { expect(!observe(0, 0, 48), "avoid oscillation") }
+        expect(observe(0, 0, 48) && protection.limit == .requested, "restore the original preference")
         let slow = QualityPlan.make(source: src(1280, 720), choices: auto, displayFps: 60, speed: 1.25, preInterpolated: false)
         expect(slow.recipe?.id == "m5", "720p at 1.25× keeps m5")
         // Compare → nothing

@@ -40,6 +40,10 @@ struct QualityButton: View {
         .popover(isPresented: $open, arrowEdge: .top) {
             QualityPopover(state: state)
                 .frostedPanel(cornerRadius: 16)
+                .onChange(of: state.debugHud) { open = false }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("aroha.player.dismissIdlePopovers"))) { _ in
+            open = false
         }
         .onChange(of: open) { _, isOpen in player.holdControls("aroha.quality.panel", isOpen) }
         .onDisappear { player.holdControls("aroha.quality.panel", false) }
@@ -135,8 +139,8 @@ struct QualityPopover: View {
                     }
                 }
                 interpRow(0, title: "关闭（原帧 \(sourceFpsLabel)）", subtitle: "原生帧率直通", disabled: state.isPreInterpolated)
-                interpRow(1, title: "双倍流畅（24→48fps · 低功耗）", subtitle: "VTLowLatency 2× 补帧", disabled: interpDisabled)
-                interpRow(2, title: "跟随屏幕（24→60/120fps）", subtitle: "VTFrameRateConversion 匹配刷新率", disabled: interpDisabled)
+                interpRow(1, title: "双倍流畅", subtitle: "优先使用低延迟双倍补帧", disabled: interpDisabled)
+                interpRow(2, title: "跟随屏幕", subtitle: "依当前倍速、刷新率与播放负载调整补帧", disabled: interpDisabled)
             }
 
             Rectangle().fill(Color.white.opacity(0.09)).frame(height: 1)
@@ -307,16 +311,17 @@ struct QualityHud: View {
     private var vtSummary: String {
         if state.compare { return "旁路（原画对比）" }
         if state.isPreInterpolated { return "离线预补帧 · 已启用" }
+        if state.interpUnavailable { return "补帧不可用 · 原帧" }
         let s = stats
         let modeName: String = switch s.interpMode {
-        case "ll": "VTLowLatency 2×"
+        case "ll": "VTLowLatency"
         case "frc": "VTFrameRateConversion"
         case "off": "已关闭"
         case "idle": "待机"
         default: state.interpTarget != nil ? "准备中" : "关闭"
         }
         let targetStr = state.interpTarget.map { String(format: "→ %.0f fps", $0) } ?? state.source.map { String(format: "%.2f fps", $0.fps) } ?? ""
-        let actualStr = s.actualFps > 1 ? String(format: " · 实测 %.1f fps", s.actualFps) : ""
+        let actualStr = s.actualFps > 1 ? String(format: " · 滤镜估算 %.1f fps", s.actualFps) : ""
         let msStr = s.interpMs > 0.01 ? String(format: " · %.1f ms/对", s.interpMs) : ""
         let synthStr = s.synthesized > 0 ? " · 合成 \(s.synthesized)" : ""
         if state.interpTarget == nil && s.interpMode.isEmpty { return "\(state.interpNote)\(actualStr)" }
@@ -341,7 +346,8 @@ struct QualityHud: View {
                                          s.bitrateKbps.map { String(format: " · %.1f Mbps", $0 / 1000) } ?? "", s.hdr ? " · HDR" : ""))
                 }
                 line("画质链", state.tierLabel + (state.recipeReason.isEmpty ? "" : "（\(state.recipeReason)）") + " · \(state.shaderPasses) Pass")
-                line("补帧", vtSummary)
+                line("补帧", (state.protecting ? "同步保护 · " : "") + vtSummary)
+                line("音画偏差", String(format: "%+.0f ms", player.stats.avsync * 1000))
                 line("丢帧", "10 秒内迟到 \(stats.delayed10s) · 丢帧 \(stats.dropped10s) · 累计丢帧 \(stats.totalDropped)")
                 line("渲染", "\(stats.vo.isEmpty ? "-" : stats.vo) · hwdec: \(stats.hwdec.isEmpty ? "sw" : stats.hwdec) · 屏幕 \(String(format: "%.0f Hz", state.displayFps))")
                 line("GPU 预测", String(format: "%.0f%%（参考估算）", state.predictedLoad * 100))
@@ -408,7 +414,7 @@ struct QualityConfigView: View {
     var body: some View {
         let _ = PluginHost.shared.settingsVersion
         VStack(alignment: .leading, spacing: 14) {
-            VideoConfigCard(title: "画面增强与补帧", note: "1080p 片源自动匹配修复配方并开启 2× 48fps 低功耗补帧；4K / HDR 自动原画直通。") {
+            VideoConfigCard(title: "画面增强与补帧", note: "按片源、播放速度和刷新率调整补帧。4K 和 HDR 片源不启用实时补帧。") {
                 VStack(alignment: .leading, spacing: 12) {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("默认画面配方").font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.secondaryText)
@@ -427,8 +433,8 @@ struct QualityConfigView: View {
                                 settings.set("interpDisplay", mode == 2)
                                 setGlobal("interp", mode != 0)
                             })) {
-                            Text("关闭 24fps").tag(0)
-                            Text("双倍 48fps").tag(1)
+                            Text("关闭（原帧）").tag(0)
+                            Text("双倍流畅").tag(1)
                             Text("跟随屏幕").tag(2)
                         }
                         .pickerStyle(.segmented)
