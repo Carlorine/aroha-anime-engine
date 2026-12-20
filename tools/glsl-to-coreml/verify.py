@@ -89,10 +89,12 @@ def validate(tmp: Path, shaders_dir: Path, models_dir: Path):
     }
     run = tmp / "check"
     subprocess.run(["swiftc", "-parse-as-library", "-O", here / "Check.swift", "-o", run], check=True)
+    checked = 0
     for family, expected in reference.items():
-        for height in (720, 1080):
-            name = f"{family}_{height}"
-            path = models_dir / f"{name}.mlmodelc"
+        paths = sorted(models_dir.glob(f"{family}_*.mlmodelc"),
+                       key=lambda p: tuple(int(n) for n in re.findall(r"\d+", p.stem.removeprefix(f"{family}_"))))
+        for path in paths:
+            name = path.stem
             log = subprocess.check_output([run, path, raw, tmp / "out"], text=True)
             ms = [float(line.split(",")[-1]) for line in log.splitlines() if line.startswith("MS,")]
             ane_ops = sum(1 for line in log.splitlines() if line.startswith("PLAN,") and line.endswith(",ANE"))
@@ -101,7 +103,10 @@ def validate(tmp: Path, shaders_dir: Path, models_dir: Path):
             err = np.abs(actual - expected[:128, :128]) * 255
             print(f"{name} ane_ops={ane_ops}/{total_ops} cold_ms={ms[0]:.3f} warm_median_ms={np.median(ms[1:]):.3f} "
                   f"mae_255={err.mean():.4f} p99_255={np.percentile(err, 99):.4f} max_255={err.max():.4f}")
+            assert total_ops > 0 and ane_ops == total_ops
             assert err.mean() < 1 and np.percentile(err, 99) < 4
+            checked += 1
+    assert checked > 0, f"No compiled M5/ArtCNN .mlmodelc models found in {models_dir}"
 
 
 if __name__ == "__main__":

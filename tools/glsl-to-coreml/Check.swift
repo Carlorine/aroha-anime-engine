@@ -28,8 +28,19 @@ func device(_ value: MLComputeDevice) -> String {
             print("PLAN,\(name),\(op.operatorName),\(op.outputs[0].name),\(supported),\(pref)")
         }
         let model = try await MLModel.load(contentsOf: url, configuration: cfg)
-        let height = name.hasSuffix("720") ? 720 : 1080
-        let width = height * 16 / 9
+        let inputDesc = model.modelDescription.inputDescriptionsByName[m5 ? "rgb" : "luma"]!
+        let width: Int
+        let height: Int
+        if m5 {
+            let shape = inputDesc.multiArrayConstraint!.shape.map(\.intValue)
+            height = shape[2]
+            width = shape[3]
+        } else {
+            let img = inputDesc.imageConstraint!
+            width = img.pixelsWide
+            height = img.pixelsHigh
+        }
+        precondition(width >= 64 && height >= 64)
         let pattern = try Data(contentsOf: URL(fileURLWithPath: args[2]))
         let input: MLFeatureValue
         if m5 {
