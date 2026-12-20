@@ -7,7 +7,10 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square" alt="MIT License" /></a>
 </p>
 
-> **一句话讲明白这个仓库是干嘛的**：
+**[▶ 观看画质对比 · 12 秒](https://aroha.win/videos/engine.mp4)**　·　[下载 4K 120 fps 横版演示（HEVC，81 MiB）](https://github.com/asashiki/aroha-anime-engine/releases/download/demo-4k120/Aroha-4K120.mp4)　·　[观看播放器宣传片](https://aroha.win/videos/aroha.mp4)
+
+同一段动画，先看原速，再放大慢放。4K 120 fps 版本为离线导出，实际播放效果取决于设备和屏幕刷新率。
+
 > 看动漫时想同时打开**「画面变清晰（超分）」**和**「动作变丝滑（补帧）」**，以前轻薄本和移动设备根本扛不住（发烫、掉电快、换镜头还乱闪残影）。
 > 我们结合**日本二维动漫的作画规律**和**苹果芯片里平时看视频闲置的 AI 硬件（神经网络引擎 ANE）**，把整套底层重新打磨了一遍——让哪怕没有风扇的轻薄设备，也能冷静、省电、不闪残影地跑满高清补帧。
 
