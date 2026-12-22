@@ -6,8 +6,10 @@ Generated MLProgram models run natively across macOS, iOS, iPadOS, and tvOS.
 """
 import argparse
 import re
+import shutil
 import subprocess
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import coremltools as ct
 import numpy as np
@@ -132,6 +134,24 @@ def parse_size(token: str) -> tuple[int, int]:
     return w, h
 
 
+def compile_mlpackage(pkg_path: Path, out_dir: Path):
+    if subprocess.run(["xcrun", "-f", "coremlcompiler"],
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+        subprocess.run(["xcrun", "coremlcompiler", "compile", pkg_path, out_dir], check=True)
+        return
+    # Command Line Tools-only macOS lacks Xcode's coremlcompiler; use CoreML.framework directly.
+    compiled = Path(ct.models.utils.compile_model(str(pkg_path)))
+    dst = out_dir / f"{pkg_path.stem}.mlmodelc"
+    if compiled.resolve() == dst.resolve():
+        return
+    if dst.exists():
+        shutil.rmtree(dst)
+    try:
+        shutil.copytree(compiled, dst)
+    finally:
+        shutil.rmtree(compiled, ignore_errors=True)
+
+
 def build(name: str, w: int, h: int, shaders_dir: Path, out_dir: Path, work_dir: Path, target_key: str):
     opset = TARGETS[target_key]
     program, lic, author, opts = (m5 if name == "M5" else artcnn)(shaders_dir, h, w, opset)
@@ -152,7 +172,7 @@ def build(name: str, w: int, h: int, shaders_dir: Path, out_dir: Path, work_dir:
     pkg_path = work_dir / f"{stem}.mlpackage"
     model.save(pkg_path)
     out_dir.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["xcrun", "coremlcompiler", "compile", pkg_path, out_dir], check=True)
+    compile_mlpackage(pkg_path, out_dir)
     print(f"Built {out_dir / f'{stem}.mlmodelc'} ({w}x{h} -> {2*w}x{2*h}, target={target_key})")
 
 
@@ -173,6 +193,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     resolutions = args.sizes or [(h * 16 // 9, h) for h in args.heights]
-    for family in args.families:
-        for width, height in resolutions:
-            build(family, width, height, args.shaders, args.out, here, args.target)
+    with TemporaryDirectory() as tmp:
+        work_dir = Path(tmp)
+        for family in args.families:
+            for width, height in resolutions:
+                build(family, width, height, args.shaders, args.out, work_dir, args.target)
