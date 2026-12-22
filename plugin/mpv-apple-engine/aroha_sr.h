@@ -48,43 +48,43 @@ static inline void aroha_sr_close(struct aroha_sr *sr)
 static inline void aroha_sr_open(struct aroha_sr *sr, int style, int width, int height,
                           CVPixelBufferRef src, bool bt601, int chroma)
 {
-    if (sr->width == width && sr->height == height) return;
-    aroha_sr_close(sr);
-    sr->width = width;
-    sr->height = height;
+    if ((style != 1 && style != 2) || !src) return;
+    if (sr->width != width || sr->height != height) {
+        aroha_sr_close(sr);
+        sr->width = width;
+        sr->height = height;
+    }
+    if (sr->slot[style-1]) return;
 #if AROHA_NEURAL_APPLE
-    for (int i = 0; i < 2; i++) {
-        int id_style = i ? 3 - style : style;
-        struct aroha_worker *w = calloc(1, sizeof(*w));
-        if (!w) continue;
-        w->queue = dispatch_queue_create("win.aroha.sr",
-            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
-                                                   QOS_CLASS_USER_INTERACTIVE, 0));
-        w->job = dispatch_group_create();
-        w->deadline_ns = aroha_sr_now_ns() + 5000000000ULL;
-        sr->slot[id_style-1] = w;
-        // Prepare both styles and record a warm per-device ANE latency sample
-        // so routing adapts automatically across M1..M5 Macs, iPhones and iPads.
-        CVPixelBufferRetain(src);
-        dispatch_group_async(w->job, w->queue, ^{
-            @autoreleasepool {
-                w->model = aroha_neural_create(id_style, width, height);
-                if (w->model) {
-                    for (int pass = 0; pass < 2 && w->model; pass++) {
-                        CVPixelBufferRef test = aroha_neural_render(w->model, src, bt601, chroma);
-                        if (test) CVPixelBufferRelease(test);
-                        else {
-                            aroha_neural_destroy(w->model);
-                            w->model = NULL;
-                        }
+    struct aroha_worker *w = calloc(1, sizeof(*w));
+    if (!w) return;
+    w->queue = dispatch_queue_create("win.aroha.sr",
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
+                                               QOS_CLASS_USER_INTERACTIVE, 0));
+    w->job = dispatch_group_create();
+    w->deadline_ns = aroha_sr_now_ns() + 5000000000ULL;
+    sr->slot[style-1] = w;
+    // Prepare the requested style alone and record an uncontended per-device ANE latency
+    // sample so routing adapts accurately across M1..M5 Macs, iPhones and iPads.
+    CVPixelBufferRetain(src);
+    dispatch_group_async(w->job, w->queue, ^{
+        @autoreleasepool {
+            w->model = aroha_neural_create(style, width, height);
+            if (w->model) {
+                for (int pass = 0; pass < 2 && w->model; pass++) {
+                    CVPixelBufferRef test = aroha_neural_render(w->model, src, bt601, chroma);
+                    if (test) CVPixelBufferRelease(test);
+                    else {
+                        aroha_neural_destroy(w->model);
+                        w->model = NULL;
                     }
                 }
-                CVPixelBufferRelease(src);
             }
-        });
-    }
+            CVPixelBufferRelease(src);
+        }
+    });
 #else
-    (void)style; (void)src; (void)bt601; (void)chroma;
+    (void)bt601; (void)chroma;
 #endif
 }
 
@@ -100,7 +100,7 @@ static inline struct aroha_worker *aroha_sr_ready_for_fps(struct aroha_sr *sr, i
         if (!alive) w->disabled = true;
         // While warming up a heavy high-fps RGB stream, render immediately on GPU
         // instead of showing un-upscaled pending frames; promote to ANE if the warm probe fits.
-        *pending = alive && !heavy_prior;
+        if (pending) *pending = alive && !heavy_prior;
         return NULL;
     }
     if (w->late) {
