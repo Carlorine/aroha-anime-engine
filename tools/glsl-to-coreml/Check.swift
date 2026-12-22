@@ -41,6 +41,7 @@ func device(_ value: MLComputeDevice) -> String {
             height = img.pixelsHigh
         }
         precondition(width >= 64 && height >= 64)
+        print("SIZE,\(width),\(height)")
         let pattern = try Data(contentsOf: URL(fileURLWithPath: args[2]))
         let input: MLFeatureValue
         if m5 {

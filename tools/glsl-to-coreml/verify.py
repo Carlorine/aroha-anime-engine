@@ -29,7 +29,7 @@ def anime(shaders_dir: Path, name: str, rgb: np.ndarray):
             if sample.startswith("go_"):
                 tap, offsets = sample.removeprefix("go_").split("(")
                 x, y = [int(float(v)) + 1 for v in offsets[:-2].split(",")]
-                data = padded[int(tap)][y:y + len(rgb), x:x + len(rgb)]
+                data = padded[int(tap)][y:y + rgb.shape[0], x:x + rgb.shape[1]]
             else:
                 data = history[int(sample[2:-1])]
             result += data @ weights
@@ -65,16 +65,22 @@ def art(shaders_dir: Path, x: np.ndarray):
                 group, dx, dy = map(int, loc[:-1].split("_"))
                 weights = np.fromstring(mat, sep=",").reshape(-1, 4)
                 output = int(line.split("result")[1][0])
-                channels[output] += pad[dy:dy + len(x), dx:dx + len(x), 4 * group:4 * (group + 1)] @ weights
+                channels[output] += pad[dy:dy + x.shape[0], dx:dx + x.shape[1], 4 * group:4 * (group + 1)] @ weights
         x = np.concatenate(channels, axis=2)
         if not i:
             skip = x
         elif i <= 4:
             x = x.clip(min=0)
-    return x.reshape(len(x), len(x), 2, 2).transpose(0, 2, 1, 3).reshape(len(x) * 2, len(x) * 2, 1).clip(0, 1)
+    h, w = x.shape[:2]
+    return x.reshape(h, w, 2, 2).transpose(0, 2, 1, 3).reshape(h * 2, w * 2, 1).clip(0, 1)
 
 
 def validate(tmp: Path, shaders_dir: Path, models_dir: Path):
+    if models_dir.resolve() == (repo_root / "models/prebuilt").resolve():
+        missing = [f"{family}_{height}.mlmodelc" for family in ("M5", "ArtCNN") for height in (720, 1080)
+                   if not (models_dir / f"{family}_{height}.mlmodelc").is_dir()]
+        if missing:
+            raise ValueError(f"Missing prebuilt models: {', '.join(missing)}")
     y, x = np.indices((64, 64))
     pattern = np.stack((25 + 3 * x, 37 + 2 * y, 195 - 2 * x), axis=2).astype(np.uint8)
     pattern[y == x + 3] = [28, 206, 241]
@@ -83,19 +89,29 @@ def validate(tmp: Path, shaders_dir: Path, models_dir: Path):
     raw = tmp / "pattern.bin"
     pattern.transpose(2, 0, 1).tofile(raw)
     rgb = np.tile(pattern, (2, 2, 1)).astype(np.float64) / 255
-    reference = {
-        "M5": anime(shaders_dir, "Upscale_CNN_x2_M", anime(shaders_dir, "Restore_CNN_M", rgb)),
-        "ArtCNN": art(shaders_dir, rgb[:, :, :1]),
-    }
+    # A 128x128 input includes the receptive field around the output crop. For
+    # smaller inputs the reference must pad at the actual image boundary.
+    reference = {}
     run = tmp / "check"
     subprocess.run(["swiftc", "-parse-as-library", "-O", here / "Check.swift", "-o", run], check=True)
     checked = 0
-    for family, expected in reference.items():
+    for family in ("M5", "ArtCNN"):
         paths = sorted(models_dir.glob(f"{family}_*.mlmodelc"),
                        key=lambda p: tuple(int(n) for n in re.findall(r"\d+", p.stem.removeprefix(f"{family}_"))))
         for path in paths:
             name = path.stem
             log = subprocess.check_output([run, path, raw, tmp / "out"], text=True)
+            size = next(line for line in log.splitlines() if line.startswith("SIZE,"))
+            w, h = map(int, size.split(",")[1:])
+            key = family, min(h, 128), min(w, 128)
+            if key not in reference:
+                image = rgb[:h, :w]
+                if family == "M5":
+                    restored = anime(shaders_dir, "Restore_CNN_M", image)
+                    reference[key] = anime(shaders_dir, "Upscale_CNN_x2_M", restored)
+                else:
+                    reference[key] = art(shaders_dir, image[:, :, :1])
+            expected = reference[key]
             ms = [float(line.split(",")[-1]) for line in log.splitlines() if line.startswith("MS,")]
             ane_ops = sum(1 for line in log.splitlines() if line.startswith("PLAN,") and line.endswith(",ANE"))
             total_ops = sum(1 for line in log.splitlines() if line.startswith("PLAN,"))
@@ -103,10 +119,13 @@ def validate(tmp: Path, shaders_dir: Path, models_dir: Path):
             err = np.abs(actual - expected[:128, :128]) * 255
             print(f"{name} ane_ops={ane_ops}/{total_ops} cold_ms={ms[0]:.3f} warm_median_ms={np.median(ms[1:]):.3f} "
                   f"mae_255={err.mean():.4f} p99_255={np.percentile(err, 99):.4f} max_255={err.max():.4f}")
-            assert total_ops > 0 and ane_ops == total_ops
-            assert err.mean() < 1 and np.percentile(err, 99) < 4
+            if not total_ops or ane_ops != total_ops:
+                raise ValueError(f"{name}: not all compute plan operations prefer ANE")
+            if not (err.mean() < 1 and np.percentile(err, 99) < 4):
+                raise ValueError(f"{name}: pixel error exceeds tolerance")
             checked += 1
-    assert checked > 0, f"No compiled M5/ArtCNN .mlmodelc models found in {models_dir}"
+    if not checked:
+        raise ValueError(f"No compiled M5/ArtCNN .mlmodelc models found in {models_dir}")
 
 
 if __name__ == "__main__":

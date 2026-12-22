@@ -144,10 +144,22 @@ def compile_mlpackage(pkg_path: Path, out_dir: Path):
     dst = out_dir / f"{pkg_path.stem}.mlmodelc"
     if compiled.resolve() == dst.resolve():
         return
-    if dst.exists():
-        shutil.rmtree(dst)
     try:
-        shutil.copytree(compiled, dst)
+        # Finish copying before replacing a previous export, even across volumes.
+        with TemporaryDirectory(dir=out_dir) as tmp:
+            staged = Path(tmp) / "new"
+            previous = Path(tmp) / "previous"
+            shutil.copytree(compiled, staged)
+            if dst.exists():
+                if dst.is_symlink() or not (dst / "coremldata.bin").is_file():
+                    raise FileExistsError(f"Refusing to replace a non-model directory: {dst}")
+                dst.rename(previous)
+            try:
+                staged.rename(dst)
+            except OSError:
+                if previous.exists():
+                    previous.rename(dst)
+                raise
     finally:
         shutil.rmtree(compiled, ignore_errors=True)
 
@@ -178,7 +190,7 @@ def build(name: str, w: int, h: int, shaders_dir: Path, out_dir: Path, work_dir:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Convert Anime4K / ArtCNN mpv GLSL shaders into ANE Core ML models.")
-    parser.add_argument("families", nargs="*", default=["M5", "ArtCNN"], choices=["M5", "ArtCNN"],
+    parser.add_argument("families", nargs="*", default=["M5", "ArtCNN"], metavar="FAMILY",
                         help="Shader families to convert (default: M5 ArtCNN)")
     parser.add_argument("--shaders", type=Path, default=repo_root / "models/shaders",
                         help="Directory containing anime4k/ and artcnn/ .glsl files")
@@ -192,6 +204,12 @@ if __name__ == "__main__":
                         help="Core ML deployment target (macos15 also supports iOS/tvOS 18+; macos14 supports iOS/tvOS 17+)")
     args = parser.parse_args()
 
+    # argparse in Python 3.12 checks the entire default list against choices for nargs="*".
+    for family in args.families:
+        if family not in ("M5", "ArtCNN"):
+            parser.error(f"unknown family {family!r}; expected M5 or ArtCNN")
+    if not args.sizes and any(h < 64 or h % 18 for h in args.heights):
+        parser.error("--heights requires 16:9 heights >= 64 divisible by 18; use --sizes for other shapes")
     resolutions = args.sizes or [(h * 16 // 9, h) for h in args.heights]
     with TemporaryDirectory() as tmp:
         work_dir = Path(tmp)
