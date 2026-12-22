@@ -28,7 +28,7 @@ index 3344e51442c75961e13ec4ada77bacf1fa19562d..b002954d253e5024e9ae8593178e913f
      {"estimated-vf-fps", mp_property_vf_fps},
 diff --git a/video/out/aroha_neural.h b/video/out/aroha_neural.h
 new file mode 100644
-index 0000000..162ce7d
+index 0000000..71c161c
 --- /dev/null
 +++ b/video/out/aroha_neural.h
 @@ -0,0 +1,491 @@
@@ -525,7 +525,7 @@ index 0000000..162ce7d
 +#endif
 diff --git a/video/out/aroha_sr.h b/video/out/aroha_sr.h
 new file mode 100644
-index 0000000..8f9d2a1
+index 0000000..51bea82
 --- /dev/null
 +++ b/video/out/aroha_sr.h
 @@ -0,0 +1,146 @@
@@ -805,7 +805,7 @@ index 18a3b0c667987c6213f9b2f88eba2451899190a9..06bac2802aba7b2f893e648688163a00
      // Retrieve window contents. (Normal screenshots use vo_get_current_frame().)
      // Deprecated for VOCTRL_SCREENSHOT with corresponding flags.
 diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
-index 5bcad60..212ef67 100644
+index 5bcad60..2d5d878 100644
 --- a/video/out/vo_avfoundation.m
 +++ b/video/out/vo_avfoundation.m
 @@ -42,6 +42,7 @@

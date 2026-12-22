@@ -32,7 +32,7 @@
    - [`plugin/mpv-apple-engine/aroha_neural.h`](plugin/mpv-apple-engine/aroha_neural.h) 与 [`aroha_sr.h`](plugin/mpv-apple-engine/aroha_sr.h) **不依赖任何 `mpv` 头文件或 AppKit**，仅使用苹果系统自带的 `CoreML`、`CoreVideo`、`Grand Central Dispatch` 与 `<arm_neon.h>`；
    - 支持 **8-bit `NV12` 与 10-bit `P010`（BT.601 / BT.709）** 硬解输出的 `CVPixelBufferRef` 进、2 倍超分后的 `CVPixelBufferRef` 出，可直接送入 iOS 的 `AVSampleBufferDisplayLayer` 或 `CAMetalLayer` 显示！
 3. **自动适配不同型号 iPhone / iPad 的算力差异**：
-   - `aroha_sr_open` 会在后台自动跑一次热身测速，记录当前手机/平板芯片上的真实单帧耗时（`warm_ms` / `ema_ms`）；
+   - 每次选用配方时调用 `aroha_sr_open`，只在首次使用该分辨率和配方时后台加载并预热模型。首次切换到另一种配方也会有预热等待，同分辨率切回时复用已加载的模型。这样可减少两个模型争用 ANE 对热身测速的影响；
    - 调用 `aroha_sr_ready_for_fps(&sr, style, targetFps, active, &pending)` 时，会自动比较**当前设备实测耗时**与**每帧时间预算（`1000 / targetFps`）**——算得过来就用 ANE 省电，算不过来自动通知渲染层回退到轻量着色器，绝不硬撑导致音画不同步。
 
 ---
@@ -43,7 +43,7 @@
 苹果的神经网络引擎（ANE）专用编译器要求卷积输入具有**固定的静态宽高（Static Tensor Shape）**，才能将 `50/50`（`Anime4K`）或 `14/14`（`ArtCNN`）算子 100% 编译进 ANE 硬件执行；一旦改用动态可变宽高（Dynamic Shape），大量边界填充与像素重排（PixelShuffle）算子会从 ANE 退回 CPU/GPU，瞬间失去省电优势。
 
 ### 2. 一键扩展任意比例（剧场版 `1920×800` / 4:3 老番 `1440×1080` / 移动端 `960×540`）
-我们的导出器 [`tools/glsl-to-coreml/export.py`](tools/glsl-to-coreml/export.py) 和运行时加载器 [`aroha_neural.h`](plugin/mpv-apple-engine/aroha_neural.h) **支持任意宽度为 8 的倍数、高度为偶数的分辨率**：
+我们的导出器 [`tools/glsl-to-coreml/export.py`](tools/glsl-to-coreml/export.py) 和运行时加载器 [`aroha_neural.h`](plugin/mpv-apple-engine/aroha_neural.h) 支持宽高至少 64、宽度为 8 的倍数且高度为偶数的分辨率：
 
 ```bash
 # 一键生成剧场版宽银幕 (1920x800, 1920x816)、4:3 经典番 (1440x1080) 与移动端 540p (960x540) 的 ANE 模型
