@@ -102,6 +102,40 @@ struct PreInterpRegression {
         print("PASS: local luma/chroma, FRC group guard, dark cut, motion, gap, rejected sample, EOF")
     }
 
+    static func checkTiming(in dir: URL) async throws {
+        func render(_ name: String, rate: Int, filter: String, target: Int) async throws -> URL {
+            let src = dir.appendingPathComponent("\(name).mp4")
+            _ = try run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                         "testsrc2=size=1280x720:rate=\(rate):duration=1", "-vf", filter,
+                         "-enc_time_base:v", "1/24000", "-fps_mode", "passthrough",
+                         "-c:v", "libx264", "-preset", "ultrafast", "-bf", "0", src.path])
+            return try await PreInterpWorker.process(
+                sourceURL: src, headers: [:], targetFps: target, workDir: dir.appendingPathComponent("work"),
+                outputDir: dir, fileStem: "\(name)-out", onProgress: { _, _ in })
+        }
+
+        // Adjacent source times jitter by ±1 ms. Both sides of a pair used to skip the same output slot.
+        let jitter = try await render("jitter", rate: 24,
+            filter: #"settb=1/24000,setpts=PTS+24*eq(N\,5)-24*eq(N\,6)"#, target: 48)
+        let times = try run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                             "frame=pts_time", "-of", "default=nw=1:nk=1", jitter.path])
+        let pts = String(decoding: times, as: UTF8.self).split(separator: "\n").compactMap { Double($0) }
+        let maxGap = zip(pts, pts.dropFirst()).map { $1 - $0 }.max() ?? 0
+        guard pts.count == 48, maxGap < 0.025 else {
+            throw Failure(description: "Uneven 48 fps output: \(pts.count) frames, max gap \(maxGap)s")
+        }
+
+        // Extend the penultimate frame from 40 to 200 ms. The final frame must still last only 40 ms.
+        let vfr = try await render("vfr", rate: 25, filter: #"setpts=PTS+4*gte(N\,24)"#, target: 60)
+        let duration = try run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                "stream=duration", "-of", "default=nw=1:nk=1", vfr.path])
+        let seconds = Double(String(decoding: duration, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
+        guard let seconds, abs(seconds - 1.16) <= 1.0 / 60 else {
+            throw Failure(description: "Wrong VFR video duration: \(seconds ?? -1)s, expected 1.16s ± one frame")
+        }
+        print("PASS: 48 frames, max gap \(maxGap)s, VFR duration \(seconds)s")
+    }
+
     static func check() async throws {
         try checkDrawings()
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -146,6 +180,7 @@ struct PreInterpRegression {
         }
         guard failures.isEmpty else { throw Failure(description: failures.joined(separator: "\n")) }
         print("PASS: \(pts.count) frames, 4 clean cuts, final gray frame, audio shifts \(shifts) samples at 48 kHz")
+        try await checkTiming(in: dir)
     }
 
     static func main() async {
