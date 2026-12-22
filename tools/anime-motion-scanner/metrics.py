@@ -6,7 +6,7 @@ import numpy as np
 
 
 def read(path):
-    p = np.genfromtxt(path, delimiter=",", names=True).view(np.recarray)
+    p = np.atleast_1d(np.genfromtxt(path, delimiter=",", names=True)).view(np.recarray)
     assert np.all(p.right == np.arange(1,len(p)+1)) and np.all(p.dt > 0)
     return p
 
